@@ -53,6 +53,13 @@ class ClientSession:
     # accepted inside an armed window.
     followup: FollowUpState = field(default_factory=FollowUpState)
     followup_candidate_authorized: bool = False
+    # Per-connection bounded PCM replay cache.  Never shared between devices,
+    # persisted, or uploaded to any external service. Only a successful reply
+    # becomes replayable (and only within a short TTL).
+    last_spoken_pcm: bytes = b""
+    last_spoken_rate: int = 0
+    last_spoken_text: str = ""
+    last_spoken_at: float = 0.0
 
     # NetworkSpeaker control ACKs.
     speaker_volume_ack_queue: asyncio.Queue = field(default_factory=asyncio.Queue)

@@ -7,10 +7,10 @@ source ./homeai_runtime.sh
 
 homeai_migrate_legacy_env "./.env"
 homeai_require_config
-homeai_enforce_standard_voice
+homeai_require_local_speech_profile
 homeai_activate_runtime "./requirements.txt"
 
-echo "=== HomeAIAgent ASR2 + TTS protocol ==="
+echo "=== HomeAIAgent local Voice Edge speech contract ==="
 python protocol_selftest.py
 
 echo

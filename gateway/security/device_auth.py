@@ -335,7 +335,15 @@ class DeviceAuthManager:
         now = _utc_now()
         payload["gateway_started_at"] = now
         devices = payload.setdefault("devices", {})
-        for raw in devices.values():
+        # Runtime status is a live visibility surface, not an audit archive.
+        # Unknown/unregistered observations from a previous Gateway process
+        # cannot still be connected after restart, so prune them here.
+        # Registered devices remain visible as offline records.
+        for device_id in list(devices):
+            if device_id not in self.records:
+                devices.pop(device_id, None)
+                continue
+            raw = devices.get(device_id)
             if not isinstance(raw, dict):
                 continue
             raw["connected"] = False
@@ -363,6 +371,14 @@ class DeviceAuthManager:
                 role=context.role,
                 reason="newer_connection_active",
             )
+            return
+        # Do not retain disconnected UNKNOWN_OBSERVED devices forever.
+        # The audit log already preserves the security history; device_status
+        # should describe the current runtime state only.
+        if context.device_id not in self.records:
+            if isinstance(devices, dict) and context.device_id in devices:
+                devices.pop(context.device_id, None)
+                self._runtime_write(payload)
             return
         self._runtime_mark(
             device_id=context.device_id,

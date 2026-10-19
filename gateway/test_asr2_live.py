@@ -1,28 +1,24 @@
 #!/usr/bin/env python3
+"""Manual live check of the saved device WAV through local SenseVoice.
+
+Run when Gateway owns the local 18791 SSH tunnel and Voice Edge is healthy.
+Never sends the recording to a cloud speech provider.
+"""
 import asyncio
-import importlib.util
-import sys
+import os
 from pathlib import Path
+from voice_edge_tts import VoiceEdgeSettings, voice_edge_asr
 
-base = Path(__file__).resolve().parent
-gateway = base / "companion_gateway.py"
-name = "homeai_gateway_asr2_live_test"
-spec = importlib.util.spec_from_file_location(name, gateway)
-m = importlib.util.module_from_spec(spec)
-sys.modules[name] = m
-assert spec.loader
-spec.loader.exec_module(m)
-
-wav_path = m.HOMEAI_DEBUG_DIR / "latest_input.wav"
+wav_path = Path(os.getenv("HOMEAI_ASR_TEST_WAV", str(Path.home()/".local/share/HomeAIAgent/debug/latest_input.wav"))).expanduser()
 if not wav_path.exists():
-    raise SystemExit(
-        f"latest_input.wav 不存在。先让设备录一次音；默认路径：{m.HOMEAI_DEBUG_DIR / 'latest_input.wav'}"
-    )
+    raise SystemExit(f"No WAV at {wav_path}; capture a test utterance and set HOMEAI_ASR_TEST_WAV")
 
 async def main():
-    print(f"[TEST] ASR endpoint={m.VOLCENGINE_ASR_ENDPOINT}")
-    print(f"[TEST] ASR resource={m.VOLCENGINE_ASR_RESOURCE_ID}")
-    text = await m.volcengine_transcribe(wav_path.read_bytes())
-    print(f"[PASS] transcript={text}")
+    cfg = VoiceEdgeSettings.from_environment()
+    transcript = await voice_edge_asr(wav_path.read_bytes(), cfg)
+    if not transcript:
+        raise RuntimeError("SenseVoice returned empty transcript")
+    print(f"[OK] SenseVoice local transcript={transcript!r}")
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

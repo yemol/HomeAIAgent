@@ -124,6 +124,83 @@ class FollowUpState:
         ]
 
 
+def _compact_voice_command(transcript: str) -> str:
+    """Only normalize insignificant punctuation/space, never paraphrase ASR."""
+    return re.sub(r"[\s，。,.！？?!！：:；;、\"“”‘’（）()]+", "", str(transcript or "")).lower()
+
+
+def is_semantically_empty_utterance(transcript: str) -> bool:
+    """SenseVoice can return a period for silence. Do not submit it to LLM."""
+    return not bool(re.search(r"[\u4e00-\u9fffA-Za-z0-9]", str(transcript or "")))
+
+
+def followup_quick_action(
+    transcript: str,
+    *,
+    has_context: bool,
+    has_replay_audio: bool,
+    estimated_snr_db: float = 99.0,
+    recent_turns: list[dict[str, str]] | None = None,
+) -> str | None:
+    """Strictly limited, safe no-LLM intent shortcuts for *armed* follow-ups.
+
+    Caller MUST have already checked the device's one-shot arm authorization.
+    This helper does not authorize a fresh PTT or an unrelated new topic.
+    Less clear text still goes through the isolated OpenClaw Context Judge.
+    """
+    if not has_context or estimated_snr_db < 6.0:
+        return None
+    compact = _compact_voice_command(transcript)
+    if has_replay_audio and compact in {
+        "再说一次", "再说一遍", "再讲一遍", "重复一遍", "重复一下", "再重复一次",
+        "重新说一遍", "重新讲一遍", "没听清再说一遍", "没听清再说一次",
+        "刚才没听清再说一遍", "刚才没听清再说一次", "你再说一遍", "你再说一次",
+    }:
+        return "repeat"
+    if compact in {
+        "继续说", "继续讲", "接着说", "接着讲", "接着说吧", "接着讲吧",
+        "继续刚才的话题", "继续刚才的内容", "继续说下去", "继续讲下去",
+        "再详细一点", "说详细一点", "再具体一点", "展开说说", "详细讲讲",
+        "那为什么呢", "为什么会这样", "那然后呢", "接下来呢",
+        "那昨天呢", "那前天呢", "那明天呢", "那之前呢", "上一条呢",
+    }:
+        return "continue"
+
+    # Longer no-wake questions are normally judged by an isolated LLM. For a
+    # very narrow subset, a strong topical anchor in the *last spoken reply*
+    # is enough to avoid a flaky 12-second judge round-trip. Explicit actions,
+    # low-SNR input, unrelated topics, and uncertain references still go to
+    # the original fail-closed Context Judge.
+    if estimated_snr_db < 10.0 or not recent_turns or not 7 <= len(compact) <= 44:
+        return None
+    if not compact.startswith(("那", "那么", "所以")):
+        return None
+    if not (
+        str(transcript or "").rstrip().endswith(("？", "?", "吗", "呢"))
+        or compact.endswith(("多少", "多高", "多久", "怎么", "为什么", "哪里"))
+    ):
+        return None
+    if any(term in compact for term in (
+        "转账", "支付", "付款", "下单", "购买", "删除", "清空", "关机", "注销",
+        "发邮件", "发送", "设置", "修改", "改成", "锁门", "开门", "记住", "保存",
+        "执行", "解锁", "重置", "上传", "下载", "启动", "关闭", "打开",
+    )):
+        return None
+
+    last_reply = _compact_voice_command(str(recent_turns[-1].get("assistant") or ""))
+    # Two-character anchors are intentionally conservative, not a general
+    # keyword-matching ASR gate. Unrelated questions go to the LLM Judge.
+    salient_anchors = (
+        "高位", "低位", "金价", "股价", "利率", "价格", "涨幅", "跌幅",
+        "续航", "电量", "电池", "功耗", "时长", "配方", "菜谱", "备菜",
+        "天气", "温度", "音量", "模型", "音质", "语音", "舵机", "设备",
+        "流程", "报告", "课程", "学生", "老师", "股票", "游戏", "版本",
+    )
+    if any(anchor in compact and anchor in last_reply for anchor in salient_anchors):
+        return "continue"
+    return None
+
+
 def build_followup_judge_prompt(
     turns: list[dict[str, str]],
     candidate: str,

@@ -43,8 +43,8 @@ async def main() -> int:
 
     print(f"[READY] split feed valid total={total}")
     print(
-        "[SCHEDULE] 09,11,13,15,17,19,21,23,01 / "
-        "quiet 01:00-09:00"
+        "[SCHEDULE] 09,12,16,22 / "
+        "four daily refreshes"
     )
     return 0
 

@@ -4,6 +4,8 @@ HomeAIAgent 的统一 Gateway。当前代码同时负责主 Agent、Mini、Kitch
 
 ## 当前提交基线
 
+**2026-10-19 Voice Edge 性能优化 R2**：保留 FollowupQuick R1 连续追问和原有 Vivian 24kHz 播放；新增短句内存 PCM 缓存、单轮回复 HTTP keep-alive 复用，以及首个 PCM 块/整句完成耗时记录。详见 `VOICE_EDGE_性能优化_R2_2026-10-19.md`。不改变 Air 的 P0.9 服务端和终端固件。
+
 - Mini、主 Agent 与 KitchenTerminal 保持独立会话和提醒域。
 - NetworkSpeaker / Dock 使用现有 WebSocket PCM 协议与 A6 设备认证。
 - Dock 助眠功能由 Gateway 控制，不要求修改 Dock 固件。
@@ -138,3 +140,23 @@ python3 test_kitchen_r50_10_shopping_identity_match.py
 - 不提交 `__pycache__`、日志、调试录音和下载后的 PCM 素材。
 - 助眠素材使用安装器维护，不和 Gateway 源码包绑定。
 - 功能修改必须保留 Main / Mini / KitchenTerminal 的会话隔离和设备路由。
+
+## Voice Edge 本地双向语音引擎（SSH/Tailscale）
+
+详见 [VOICE_EDGE_接入说明.md](VOICE_EDGE_接入说明.md) 与 [VOICE_EDGE_SSH_验收报告.md](VOICE_EDGE_SSH_验收报告.md)。
+
+本版语音路径为 **Air SenseVoiceSmall INT8 本地 ASR → OpenClaw → Air Qwen3-TTS Vivian INT4 本地 TTS**。P0.9 ASR 只接受 audio/wav 和16/44.1/48kHz采样率，因此Vivian 24kHz 回环测试音频只在ASR输入端转换成16kHz；TTS播放仍是24kHz；不再调用豆包 ASR/TTS 或云端 fallback。使用现有 AsyncSSH/Tailscale 通道中的 `127.0.0.1:18790` (OpenClaw) 与 `127.0.0.1:18791` (Voice Edge)。Air 的 8765/8766 保持 loopback-only。
+
+Vivian 保留原生 PCM16 mono 24kHz；主 Agent/Mini 采用短首句 + 预生成下一句的低延迟派发。每个短句仍完整接收 PCM 后启动该短句播放，且终端硬件能否无重采样播放 24kHz 尚需实机验收。本版仅替换 Gateway，不修改终端固件、A6 observe、小K、提醒、白噪音、NetworkSpeaker 既有逻辑。
+
+
+### 2026-10-19 FollowupQuick R1
+
+新增已授权连续追问的快速判断、24kHz 单设备语音重播缓存、纯标点识别过滤。常见“再说一次”跳过 OpenClaw 与 TTS 再合成。安装和限制参见 `VOICE_EDGE_连续对话优化_2026-10-19.md`。
+
+
+## R1 可选 OpenClaw → Vivian 增量语音（2026-10-19）
+
+本次只增加 Main/Mini Companion 对话的可选流式语音实现。默认不开启；
+原本的非流式 OpenClaw 和 Vivian 本地分句流程保持可用。
+完整说明参见 `STREAMING_VOICE_R1_README.md`。

@@ -204,8 +204,11 @@ async def main() -> None:
     assert "_register_voice_turn_fence" in kitchen_chat_src
 
     inventory_src = inspect.getsource(g._kitchen_inventory_recommend_entries)
-    assert "OPENCLAW_KITCHEN_TOOL_USER" in inventory_src
+    assert "_new_kitchen_tool_session_key" in inventory_src
+    assert "x-openclaw-session-key" in inventory_src
+    assert "_cleanup_openclaw_kitchen_tool_session" in inventory_src
     assert '"user": OPENCLAW_KITCHEN_USER' not in inventory_src
+    assert '"user": OPENCLAW_KITCHEN_TOOL_USER' not in inventory_src
 
     print("PASS: strict Main / Mini / Kitchen terminal-domain routing")
 

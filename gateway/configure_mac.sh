@@ -15,11 +15,10 @@ else
   echo "[BACKUP] $HOMEAI_CONFIG_FILE.bak_$STAMP"
 fi
 
-echo "Reconfigure HomeAIAgent persistent connection settings."
+echo "Reconfigure HomeAIAgent OpenClaw + SSH settings."
+echo "Speech is local-only and is configured by tools/configure_voice_edge.sh."
 echo "Press Enter for secret fields to keep the existing value."
 
-read -s "VOLC_KEY?VOLCENGINE_API_KEY (Enter=keep): "
-echo
 read -s "OPENCLAW_KEY?OPENCLAW_TOKEN (Enter=keep): "
 echo
 
@@ -38,12 +37,11 @@ read "SSH_HOST?OpenClaw Tailscale IP / hostname [${CURRENT_HOST:-required}]: "
 SSH_HOST="${SSH_HOST:-$CURRENT_HOST}"
 [ -n "$SSH_HOST" ] || { echo "[FAIL] SSH host cannot be empty."; exit 3; }
 
-read "LOCAL_PORT?Local tunnel port [$CURRENT_LOCAL_PORT]: "
+read "LOCAL_PORT?Local OpenClaw tunnel port [$CURRENT_LOCAL_PORT]: "
 LOCAL_PORT="${LOCAL_PORT:-$CURRENT_LOCAL_PORT}"
 read "REMOTE_PORT?Remote OpenClaw port [$CURRENT_REMOTE_PORT]: "
 REMOTE_PORT="${REMOTE_PORT:-$CURRENT_REMOTE_PORT}"
 
-[ -z "$VOLC_KEY" ] || homeai_upsert_config_value VOLCENGINE_API_KEY "$VOLC_KEY"
 [ -z "$OPENCLAW_KEY" ] || homeai_upsert_config_value OPENCLAW_TOKEN "$OPENCLAW_KEY"
 homeai_upsert_config_value OPENCLAW_SSH_USER "$SSH_USER"
 homeai_upsert_config_value OPENCLAW_SSH_HOST "$SSH_HOST"
@@ -51,7 +49,9 @@ homeai_upsert_config_value OPENCLAW_LOCAL_PORT "$LOCAL_PORT"
 homeai_upsert_config_value OPENCLAW_REMOTE_PORT "$REMOTE_PORT"
 homeai_upsert_config_value OPENCLAW_BASE_URL "http://127.0.0.1:${LOCAL_PORT}"
 chmod 600 "$HOMEAI_CONFIG_FILE"
-unset VOLC_KEY OPENCLAW_KEY SSH_USER SSH_HOST
+unset OPENCLAW_KEY SSH_USER SSH_HOST
 
 echo "[OK] Updated connection settings without replacing unrelated config keys:"
 echo "     $HOMEAI_CONFIG_FILE"
+echo "[NEXT] Configure local Voice Edge speech with:"
+echo "       bash tools/configure_voice_edge.sh enable --remote-token-file '<Air .voice_token absolute path>'"

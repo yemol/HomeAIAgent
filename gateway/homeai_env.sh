@@ -72,10 +72,10 @@ homeai_missing_required_config() {
   local missing=()
   local key value
   for key in \
-    VOLCENGINE_API_KEY \
     OPENCLAW_TOKEN \
     OPENCLAW_SSH_USER \
-    OPENCLAW_SSH_HOST
+    OPENCLAW_SSH_HOST \
+    VOICE_EDGE_TOKEN_FILE
   do
     value="$(homeai_config_get "$key")"
     if [ -z "$value" ]; then
@@ -103,58 +103,28 @@ homeai_require_complete_config() {
   fi
 }
 
-homeai_enforce_standard_voice() {
-  # Standard-voice convergence guard.
-  # Do not rely on a one-time marker: every Gateway start verifies the persisted
-  # values and rewrites only the TTS resource/voice fields when they drift.
-  local desired_voice="zh_female_vv_uranus_bigtts"
-  local desired_resource="seed-tts-2.0"
+homeai_require_local_speech_profile() {
   local cfg="$HOMEAI_CONFIG_FILE"
-
   [ -f "$cfg" ] || return 0
 
-  mkdir -p "$HOMEAI_CONFIG_DIR"
-  local current_voice=""
-  local current_resource=""
-  current_voice="$(grep '^VOLCENGINE_TTS_VOICE=' "$cfg" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
-  current_resource="$(grep '^VOLCENGINE_TTS_RESOURCE_ID=' "$cfg" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  local asr tts asr_fallback tts_fallback rate
+  asr="$(homeai_config_get ASR_PROVIDER)"
+  tts="$(homeai_config_get TTS_PROVIDER)"
+  asr_fallback="$(homeai_config_get ASR_FALLBACK)"
+  tts_fallback="$(homeai_config_get TTS_FALLBACK)"
+  rate="$(homeai_config_get VOICE_EDGE_OUTPUT_SAMPLE_RATE)"
 
-  if [ "$current_voice" != "$desired_voice" ] || [ "$current_resource" != "$desired_resource" ]; then
-    local stamp tmp backup
-    stamp="$(date +%Y%m%d_%H%M%S)"
-    backup="$cfg.bak_standard_voice_$stamp"
-    tmp="$cfg.tmp_standard_voice_$$"
-    cp "$cfg" "$backup"
-    chmod 600 "$backup"
-
-    awk -v voice="$desired_voice" -v resource="$desired_resource" '
-      BEGIN { voice_done = 0; resource_done = 0 }
-      /^[[:space:]]*(export[[:space:]]+)?VOLCENGINE_TTS_VOICE=/ {
-        if (!voice_done) {
-          print "VOLCENGINE_TTS_VOICE=" voice
-          voice_done = 1
-        }
-        next
-      }
-      /^[[:space:]]*(export[[:space:]]+)?VOLCENGINE_TTS_RESOURCE_ID=/ {
-        if (!resource_done) {
-          print "VOLCENGINE_TTS_RESOURCE_ID=" resource
-          resource_done = 1
-        }
-        next
-      }
-      { print }
-      END {
-        if (!resource_done) print "VOLCENGINE_TTS_RESOURCE_ID=" resource
-        if (!voice_done) print "VOLCENGINE_TTS_VOICE=" voice
-      }
-    ' "$cfg" > "$tmp"
-    chmod 600 "$tmp"
-    mv "$tmp" "$cfg"
-    echo "[CONFIG-ENFORCE] Volc TTS resource -> $desired_resource"
-    echo "[CONFIG-ENFORCE] Volc TTS voice -> $desired_voice"
-    echo "[CONFIG-ENFORCE] backup=$backup"
-  else
-    echo "[CONFIG-ENFORCE] standard Volc TTS pairing already correct"
+  if [ "$asr" != "voice_edge" ] || [ "$tts" != "voice_edge" ] || \
+     [ "${asr_fallback:-none}" != "none" ] || [ "${tts_fallback:-none}" != "none" ] || \
+     [ "${rate:-24000}" != "24000" ]; then
+    echo "[FAIL] Local speech profile is not active."
+    echo "       ASR_PROVIDER=voice_edge"
+    echo "       TTS_PROVIDER=voice_edge"
+    echo "       ASR_FALLBACK=none"
+    echo "       TTS_FALLBACK=none"
+    echo "       VOICE_EDGE_OUTPUT_SAMPLE_RATE=24000"
+    echo "Run: bash tools/configure_voice_edge.sh enable --remote-token-file <Air token path>"
+    return 1
   fi
+  echo "[CONFIG-GUARD] local Voice Edge speech profile confirmed: SenseVoice + Vivian 24k"
 }

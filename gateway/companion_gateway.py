@@ -2,19 +2,16 @@
 # -*- coding: utf-8 -*-
 """HomeAIAgent local Gateway for voice, OpenClaw, Info feed and display policy.
 
-Default speech path:
-  Doubao Streaming ASR 2.0 -> remote OpenClaw -> Doubao TTS 2.0.
+Default speech path (strict local-native profile):
+  SenseVoiceSmall INT8 -> remote OpenClaw -> Qwen3-TTS Vivian INT4.
 
-ASR uses the optimized bidirectional streaming WebSocket endpoint:
-  wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async
+Both ASR and TTS are served by Voice Edge on the MacBook Air through the
+managed loopback-only AsyncSSH/Tailscale forward. Qwen audio stays at its
+native PCM16 mono 24 kHz. No Doubao/Volcengine or cloud speech fallback is
+accepted by the active provider guard.
 
-ASR 2.0 duration resource:
-  volc.seedasr.sauc.duration
-
-TTS remains the validated V3 unidirectional WebSocket path.
-
-One new-console Doubao Speech API Key is used for ASR/TTS through X-Api-Key.
-The StickS3 never receives speech-provider or OpenClaw secrets.
+The StickS3/NetworkSpeaker firmware protocol and device credentials remain
+unchanged.
 """
 
 from __future__ import annotations
@@ -22,7 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import gzip
+import fcntl
 import hashlib
 import io
 import json
@@ -34,7 +31,6 @@ import shutil
 import subprocess
 import sqlite3
 import array
-import struct
 import sys
 import time
 import traceback
@@ -56,9 +52,20 @@ from websockets.http11 import Response
 from dotenv import load_dotenv
 
 from openclaw_transport import OpenClawTransportConfig, OpenClawTransportManager
+from openclaw_voice_stream import (
+    process_streamed_voice, StreamVoiceError, iter_continuous_pcm_blocks,
+)
+from voice_edge_tts import (
+    VoiceEdgeSettings, VoiceEdgeError, voice_edge_asr, voice_edge_health,
+    voice_edge_tts_pcm, voice_edge_tts_piece_pcm, voice_edge_tts_batch_client,
+    split_text_low_latency,
+)
 from kitchen_menu import KitchenMenuError, ensure_recipe_prep_first, load_kitchen_menu, match_recipe, parse_kitchen_menu, recipe_for
 from core.session import ClientSession
-from context.followup import build_followup_judge_prompt, parse_followup_decision
+from context.followup import (
+    build_followup_judge_prompt, parse_followup_decision,
+    followup_quick_action, is_semantically_empty_utterance,
+)
 from security.device_auth import AuthContext, DeviceAuthManager
 from ambient_sleep import (
     AMBIENT_SAMPLE_RATE,
@@ -143,6 +150,42 @@ HOMEAI_DATA_DIR = Path(
 # Runtime diagnostics stay outside the deployable source tree.
 HOMEAI_DEBUG_DIR = HOMEAI_DATA_DIR / "debug"
 
+# Process-level singleton guard. Port binding already prevents most duplicate
+# launches, but the lock makes the invariant explicit and independent of
+# transport/port configuration. --check intentionally does not acquire it.
+GATEWAY_PROCESS_LOCK_FILE = HOMEAI_DATA_DIR / "gateway_process.lock"
+_GATEWAY_PROCESS_LOCK_HANDLE: Any | None = None
+
+
+def _acquire_gateway_process_lock() -> None:
+    global _GATEWAY_PROCESS_LOCK_HANDLE
+    if _GATEWAY_PROCESS_LOCK_HANDLE is not None:
+        return
+    HOMEAI_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    handle = GATEWAY_PROCESS_LOCK_FILE.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        handle.seek(0)
+        owner = handle.read(256).strip() or "unknown"
+        handle.close()
+        raise RuntimeError(
+            f"another HomeAIAgent Gateway is already running ({owner})"
+        ) from exc
+    handle.seek(0)
+    handle.truncate()
+    handle.write(
+        f"pid={os.getpid()} started_at={datetime.now().astimezone().isoformat(timespec='seconds')} "
+        f"source={Path(__file__).resolve()}\n"
+    )
+    handle.flush()
+    try:
+        os.chmod(GATEWAY_PROCESS_LOCK_FILE, 0o600)
+    except OSError:
+        pass
+    _GATEWAY_PROCESS_LOCK_HANDLE = handle
+    print(f"[PROCESS] singleton lock acquired pid={os.getpid()} file={GATEWAY_PROCESS_LOCK_FILE}")
+
 # A6.0 Security Foundation. Observe mode is intentionally the default during
 # staged rollout: it measures authentication without cutting off legacy firmware.
 HOMEAI_SECURITY_ALLOW_ENFORCE = (
@@ -203,10 +246,10 @@ INFO_SUMMARY_MAX_CHARS = 160
 INFO_MAX_AGE_HOURS = int(os.getenv("HOMEAI_INFO_MAX_AGE_HOURS", "96"))
 
 # Fixed wall-clock schedule.
-# Token-saving plan: refresh every two hours at
-# 09,11,13,15,17,19,21,23,01, then pause until 09:00.
+# Token-saving plan: refresh four times daily at
+# 09:00, 12:00, 16:00, and 22:00.
 INFO_SCHEDULE_TIMEZONE = os.getenv("HOMEAI_INFO_TIMEZONE", "Asia/Taipei").strip()
-INFO_ALLOWED_HOURS = frozenset([1, 9, 11, 13, 15, 17, 19, 21, 23])
+INFO_ALLOWED_HOURS = frozenset([9, 12, 16, 22])
 
 # Each category is an independent machine-data request. Retry only on failure;
 # valid empty feeds (0 items) are accepted and are not retried.
@@ -287,7 +330,7 @@ AUDIO_ROUTE_RECONNECT_POLL_SEC = 0.10
 # A5.0 selective follow-up. No background timer is created: expiry is checked
 # only when a candidate arrives, so the feature adds no idle runtime task.
 FOLLOWUP_TIMEOUT_SEC = max(3.0, min(30.0, float(
-    os.getenv("HOMEAI_FOLLOWUP_TIMEOUT_SEC", "10")
+    os.getenv("HOMEAI_FOLLOWUP_TIMEOUT_SEC", "15")
 )))
 FOLLOWUP_AUDIO_FENCE_SEC = max(0.0, min(2.0, float(
     os.getenv("HOMEAI_FOLLOWUP_AUDIO_FENCE_SEC", "0.5")
@@ -305,6 +348,38 @@ FOLLOWUP_JUDGE_SESSION_CLEANUP = (
     os.getenv("HOMEAI_FOLLOWUP_JUDGE_SESSION_CLEANUP", "true").strip().lower()
     in {"1", "true", "yes", "on"}
 )
+
+# Audio replay avoids a second OpenClaw turn and second Vivian synthesis for
+# explicit "repeat that" requests. Keep a strict per-client memory/age cap.
+VOICE_REPLAY_MAX_BYTES = 3 * 1024 * 1024  # 65s of mono PCM16 at 24kHz
+VOICE_REPLAY_TTL_SEC = 180.0
+
+
+def _voice_replay_available(session: ClientSession, *, now: float | None = None) -> bool:
+    current = time.monotonic() if now is None else float(now)
+    return bool(
+        session.last_spoken_pcm
+        and session.last_spoken_text
+        and session.last_spoken_rate == 24000
+        and 0 < len(session.last_spoken_pcm) <= VOICE_REPLAY_MAX_BYTES
+        and 0 <= current - session.last_spoken_at <= VOICE_REPLAY_TTL_SEC
+    )
+
+
+def _cache_successful_spoken_reply(
+    session: ClientSession, text: str, pcm: bytes, rate: int,
+) -> None:
+    if rate != 24000 or not pcm or len(pcm) > VOICE_REPLAY_MAX_BYTES:
+        session.last_spoken_pcm = b""
+        session.last_spoken_text = ""
+        session.last_spoken_rate = 0
+        session.last_spoken_at = 0.0
+        return
+    session.last_spoken_pcm = pcm
+    session.last_spoken_text = text
+    session.last_spoken_rate = rate
+    session.last_spoken_at = time.monotonic()
+
 
 INFO_FRAME_WIDTH = 128
 INFO_FRAME_HEIGHT = 64
@@ -453,7 +528,7 @@ MODE = os.getenv("P0_MODE", "full").strip().lower()
 # KitchenTerminal A3.0b FIX1. The iPad loads its UI from this same Gateway process.
 # KitchenTerminal includes the validated “问逐光” PTT Q&A pipeline.
 KITCHEN_PROTOCOL = "homeai-kitchen/1.9"
-KITCHEN_UI_VERSION = "A3.0b FIX1 R50.10 · 小K SHOPPING IDENTITY MATCH FIX"
+KITCHEN_UI_VERSION = "A3.0b FIX1 R50.10b · 小K ID + RUNTIME CLEANUP FIX"
 # Baseline compatibility marker: A3.0b FIX1 R49 · 小K COOKING COCKPIT
 KITCHEN_HTTP_PATH = os.getenv("HOMEAI_KITCHEN_HTTP_PATH", "/kitchen").strip() or "/kitchen"
 KITCHEN_WS_PATH = os.getenv("HOMEAI_KITCHEN_WS_PATH", "/kitchen/ws").strip() or "/kitchen/ws"
@@ -527,79 +602,31 @@ REMINDER_QUEUE_FILE = HOMEAI_DATA_DIR / "notification_queue.json"
 REMINDER_RETRY_MAX_SEC = max(30, int(os.getenv("HOMEAI_REMINDER_RETRY_MAX_SEC", "300")))
 REMINDER_DELIVERED_HISTORY = max(20, int(os.getenv("HOMEAI_REMINDER_DELIVERED_HISTORY", "200")))
 
-ASR_PROVIDER = os.getenv("ASR_PROVIDER", "volcengine").strip().lower()
-TTS_PROVIDER = os.getenv("TTS_PROVIDER", "volcengine").strip().lower()
+ASR_PROVIDER = os.getenv("ASR_PROVIDER", "voice_edge").strip().lower()
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "voice_edge").strip().lower()
 ASR_FALLBACK = os.getenv("ASR_FALLBACK", "none").strip().lower()
 TTS_FALLBACK = os.getenv("TTS_FALLBACK", "none").strip().lower()
 
-# Volcengine / Doubao Speech, new console.
-# One Speech API Key is used through X-Api-Key.
-VOLCENGINE_API_KEY = os.getenv("VOLCENGINE_API_KEY", "").strip()
+# Voice Edge is the sole speech engine in the local-native profile.
+# ASR=SenseVoiceSmall, TTS=Qwen3-TTS Vivian INT4, native PCM16 mono 24 kHz.
+VOICE_EDGE_SETTINGS = VoiceEdgeSettings.from_environment()
 
-# Doubao Streaming ASR 2.0.
-# Current device still uses PTT, so Mini buffers the utterance first, then feeds
-# the buffered PCM to the streaming API in 200 ms frames. This removes the old
-# auc_turbo dependency without changing StickS3 firmware.
-VOLCENGINE_ASR_ENDPOINT = os.getenv(
-    "VOLCENGINE_ASR_ENDPOINT",
-    "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
-).strip()
-VOLCENGINE_ASR_RESOURCE_ID = os.getenv(
-    "VOLCENGINE_ASR_RESOURCE_ID", "volc.seedasr.sauc.duration"
-).strip()
-VOLCENGINE_ASR_CHUNK_MS = int(os.getenv("VOLCENGINE_ASR_CHUNK_MS", "200"))
-VOLCENGINE_ASR_SEND_INTERVAL_MS = int(
-    os.getenv("VOLCENGINE_ASR_SEND_INTERVAL_MS", "100")
-)
-VOLCENGINE_ASR_ENABLE_NONSTREAM = (
-    os.getenv("VOLCENGINE_ASR_ENABLE_NONSTREAM", "true").strip().lower()
-    in {"1", "true", "yes", "on"}
-)
-VOLCENGINE_ASR_END_WINDOW_MS = int(
-    os.getenv("VOLCENGINE_ASR_END_WINDOW_MS", "800")
-)
-VOLCENGINE_ASR_FORCE_TO_SPEECH_MS = int(
-    os.getenv("VOLCENGINE_ASR_FORCE_TO_SPEECH_MS", "1000")
-)
-VOLCENGINE_ASR_CONNECT_TIMEOUT = float(
-    os.getenv("VOLCENGINE_ASR_CONNECT_TIMEOUT", "8")
-)
-VOLCENGINE_ASR_FINAL_TIMEOUT = float(
-    os.getenv("VOLCENGINE_ASR_FINAL_TIMEOUT", "12")
-)
-
-# V3 one-shot text / streamed audio WebSocket.
-VOLCENGINE_TTS_ENDPOINT = os.getenv(
-    "VOLCENGINE_TTS_ENDPOINT",
-    "wss://openspeech.bytedance.com/api/v3/tts/unidirectional/stream",
-).strip()
-VOLCENGINE_TTS_RESOURCE_ID = os.getenv(
-    "VOLCENGINE_TTS_RESOURCE_ID", "seed-tts-2.0"
-).strip()
-VOLCENGINE_TTS_VOICE = os.getenv(
-    "VOLCENGINE_TTS_VOICE", "zh_female_vv_uranus_bigtts"
-).strip()
-VOLCENGINE_TTS_SAMPLE_RATE = int(os.getenv("VOLCENGINE_TTS_SAMPLE_RATE", "16000"))
-VOLCENGINE_TTS_SPEECH_RATE = int(os.getenv("VOLCENGINE_TTS_SPEECH_RATE", "0"))
-VOLCENGINE_TTS_LOUDNESS_RATE = int(os.getenv("VOLCENGINE_TTS_LOUDNESS_RATE", "0"))
-VOLCENGINE_TTS_CONNECT_TIMEOUT = float(os.getenv("VOLCENGINE_TTS_CONNECT_TIMEOUT", "8"))
-VOLCENGINE_TTS_SESSION_TIMEOUT = float(os.getenv("VOLCENGINE_TTS_SESSION_TIMEOUT", "20"))
-
-STANDARD_TTS_RESOURCE_ID = "seed-tts-2.0"
-STANDARD_TTS_VOICE = "zh_female_vv_uranus_bigtts"
-
-
-# Optional OpenAI speech fallback. Not required when domestic speech is selected.
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-OPENAI_TRANSCRIBE_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
-OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
-OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "coral")
-OPENAI_TTS_SPEED = float(os.getenv("OPENAI_TTS_SPEED", "1.05"))
-OPENAI_TTS_INSTRUCTIONS = os.getenv(
-    "OPENAI_TTS_INSTRUCTIONS",
-    "自然、亲切、简洁的家庭AI助手语气。中文清楚，语速自然，不要过度播音腔。",
-)
 MAX_AGENT_CHARS = int(os.getenv("MAX_AGENT_CHARS", "600"))
+# Opt-in, companion-only incremental OpenClaw SSE -> Vivian pipeline.
+# Kitchen/Info/Judge and default non-stream voice flow remain unchanged.
+OPENCLAW_VOICE_INCREMENTAL = os.getenv(
+    "OPENCLAW_VOICE_INCREMENTAL", "false"
+).strip().lower() in {"1", "true", "yes", "on"}
+# R2: eliminate per-sentence ACK/queue reset by one reply-level PCM sequence.
+OPENCLAW_VOICE_SMOOTH_PLAYBACK = os.getenv(
+    "OPENCLAW_VOICE_SMOOTH_PLAYBACK", "true"
+).strip().lower() in {"1", "true", "yes", "on"}
+
+# R3 opt-in: speaker-only, one dynamic sequence while Vivian is still synthesizing.
+# R2 remains default and is restored instantly by disabling this flag.
+OPENCLAW_VOICE_DYNAMIC_PLAYBACK = os.getenv(
+    "OPENCLAW_VOICE_DYNAMIC_PLAYBACK", "false"
+).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _best_effort_write_bytes(path: Path, data: bytes) -> None:
@@ -1308,7 +1335,28 @@ OPENCLAW_SSH_CONNECT_TIMEOUT_SEC = max(2.0, float(os.getenv("OPENCLAW_SSH_CONNEC
 OPENCLAW_SSH_RECONNECT_MIN_SEC = max(0.5, float(os.getenv("OPENCLAW_SSH_RECONNECT_MIN_SEC", "2")))
 OPENCLAW_SSH_RECONNECT_MAX_SEC = max(OPENCLAW_SSH_RECONNECT_MIN_SEC, float(os.getenv("OPENCLAW_SSH_RECONNECT_MAX_SEC", "30")))
 OPENCLAW_SSH_STARTUP_WAIT_SEC = max(1.0, float(os.getenv("OPENCLAW_SSH_STARTUP_WAIT_SEC", "15")))
+
+# Voice Edge shares the SAME AsyncSSH connection as OpenClaw, but owns an
+# independent local listener. A Voice Edge listener failure must never make
+# OpenClaw unavailable. Remote host is intentionally fixed to loopback so Air's
+# Voice Edge remains private even when Tailscale/LAN routing changes.
+VOICE_EDGE_TUNNEL_ENABLED = (
+    os.getenv("VOICE_EDGE_TUNNEL_ENABLED", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+VOICE_EDGE_LOCAL_PORT = int(os.getenv("VOICE_EDGE_LOCAL_PORT", "18791"))
+VOICE_EDGE_REMOTE_PORT = int(os.getenv("VOICE_EDGE_REMOTE_PORT", "8765"))
+VOICE_EDGE_TUNNEL_RETRY_SEC = max(0.5, float(os.getenv("VOICE_EDGE_TUNNEL_RETRY_SEC", "3")))
+VOICE_EDGE_REMOTE_HOST = "127.0.0.1"
 OPENCLAW_TRANSPORT_MANAGER: OpenClawTransportManager | None = None
+
+
+def _voice_edge_transport_enabled() -> bool:
+    return (
+        VOICE_EDGE_TUNNEL_ENABLED
+        and "voice_edge" in {ASR_PROVIDER, ASR_FALLBACK, TTS_PROVIDER, TTS_FALLBACK}
+        and OPENCLAW_TRANSPORT == "embedded_ssh"
+    )
 
 
 def _openclaw_transport_config() -> OpenClawTransportConfig:
@@ -1321,6 +1369,11 @@ def _openclaw_transport_config() -> OpenClawTransportConfig:
         connect_timeout_sec=OPENCLAW_SSH_CONNECT_TIMEOUT_SEC,
         reconnect_min_sec=OPENCLAW_SSH_RECONNECT_MIN_SEC,
         reconnect_max_sec=OPENCLAW_SSH_RECONNECT_MAX_SEC,
+        voice_edge_enabled=_voice_edge_transport_enabled(),
+        voice_edge_local_port=VOICE_EDGE_LOCAL_PORT,
+        voice_edge_remote_host=VOICE_EDGE_REMOTE_HOST,
+        voice_edge_remote_port=VOICE_EDGE_REMOTE_PORT,
+        voice_edge_retry_sec=VOICE_EDGE_TUNNEL_RETRY_SEC,
     )
 
 
@@ -1336,6 +1389,15 @@ def _openclaw_transport_ready() -> bool:
     if manager is None or OPENCLAW_TRANSPORT == "direct":
         return True
     return manager.ready.is_set()
+
+
+async def _wait_for_voice_edge_transport(timeout: float | None = None) -> bool:
+    if not _voice_edge_transport_enabled():
+        return True
+    manager = OPENCLAW_TRANSPORT_MANAGER
+    if manager is None:
+        return False
+    return await manager.wait_voice_edge_ready(timeout)
 
 
 def _openclaw_voice_session_key(openclaw_user: str | None = None) -> str:
@@ -1439,6 +1501,43 @@ NETWORK_SPEAKER_TTS_PACE_SEC = max(0.0, float(
     os.getenv("NETWORK_SPEAKER_TTS_PACE_SEC", "0.001")
 ))
 
+
+
+def _new_kitchen_tool_session_key() -> str:
+    # Kitchen background helpers never need conversational continuity. Keep them
+    # out of the persistent 小K chat session and delete them after each request.
+    return (
+        f"agent:{OPENCLAW_INFO_AGENT_ID}:"
+        f"homeai-kitchen-tool-{uuid.uuid4().hex}"
+    )
+
+
+def _is_safe_kitchen_tool_session_key(session_key: str) -> bool:
+    prefix = f"agent:{OPENCLAW_INFO_AGENT_ID}:homeai-kitchen-tool-"
+    return bool(
+        session_key.startswith(prefix)
+        and len(session_key) >= len(prefix) + 32
+        and "openai-user:" not in session_key
+    )
+
+
+async def _cleanup_openclaw_kitchen_tool_session(session_key: str) -> None:
+    if not _is_safe_kitchen_tool_session_key(session_key):
+        print(f"[KITCHEN-TOOL-WARN] cleanup refused unsafe key={session_key!r}")
+        return
+    try:
+        await _openclaw_gateway_rpc(
+            "sessions.delete",
+            {"key": session_key, "deleteTranscript": True},
+            timeout=OPENCLAW_INFO_CLEANUP_TIMEOUT_SEC,
+        )
+        _vlog(f"[KITCHEN-TOOL] ephemeral session deleted key={session_key}")
+    except Exception as exc:
+        # Tool cleanup failure must not break kitchen inventory recommendations.
+        print(
+            f"[KITCHEN-TOOL-WARN] cleanup failed key={session_key} "
+            f"error={type(exc).__name__}: {exc}"
+        )
 
 
 def _display_category(category: str) -> str:
@@ -3336,8 +3435,8 @@ def next_info_poll_at(now: datetime | None = None) -> datetime:
 
     candidate = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
 
-    # Exact two-hour slots: 09,11,13,15,17,19,21,23,01.
-    # After 01:00 the next slot is 09:00. There is no 00:00 refresh.
+    # Fixed daily slots: 09:00, 12:00, 16:00, and 22:00.
+    # After 22:00 the next slot is 09:00 the following day.
     while candidate.hour not in INFO_ALLOWED_HOURS:
         candidate += timedelta(hours=1)
 
@@ -3756,7 +3855,7 @@ async def info_skill_poll_loop() -> None:
     # fixed wall-clock schedule below.
 
     # Fixed wall-clock schedule remains:
-    # 09:00,11:00,13:00,15:00,17:00,19:00,21:00,23:00,01:00.
+    # 09:00, 12:00, 16:00, 22:00.
     # Then remain silent until 09:00. Each slot independently fetches game
     # and finance with bounded retries and per-category last-good fallback.
     while True:
@@ -4105,6 +4204,10 @@ class KitchenSession:
     ws: Any
     device_id: str = KITCHEN_DEVICE_ID
     hello_received: bool = False
+    # One physical KitchenTerminal may open transient upload sockets. Only the
+    # long-lived UI socket is a primary terminal connection.
+    connection_role: str = "pending"  # pending | ui | qa-upload | food-scan
+    connection_role_explicit: bool = False
     connected_at: float = field(default_factory=time.time)
     security: AuthContext = field(default_factory=AuthContext)
     current_view: str = "idle"
@@ -4142,7 +4245,11 @@ class KitchenTimer:
     notified: bool = False
 
 
+# Primary KitchenTerminal UI sessions only. Transient Q&A/photo upload sockets
+# are tracked separately so they cannot inflate client counts or receive normal
+# Kitchen broadcasts/reminders as if they were another physical 小K.
 KITCHEN_SESSIONS: list[KitchenSession] = []
+KITCHEN_CONNECTIONS: list[KitchenSession] = []
 KITCHEN_CURRENT_VIEW: dict[str, Any] = {
     "type": "kitchen.show_idle",
     "title": "厨房终端",
@@ -6092,32 +6199,6 @@ def pcm_to_wav_bytes(pcm: bytes, sample_rate: int = MIC_RATE) -> bytes:
     return out.getvalue()
 
 
-def wav_to_pcm16_mono(wav_bytes: bytes) -> tuple[bytes, int]:
-    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-        channels = wf.getnchannels()
-        width = wf.getsampwidth()
-        rate = wf.getframerate()
-        frames = wf.readframes(wf.getnframes())
-
-    if width != 2:
-        raise RuntimeError(f"TTS WAV must be PCM16; got sample width {width}")
-    if channels == 1:
-        return frames, rate
-    if channels != 2:
-        raise RuntimeError(f"Unsupported TTS channel count: {channels}")
-
-    # Simple stereo -> mono average, no external DSP dependency.
-    import array
-    samples = array.array("h")
-    samples.frombytes(frames)
-    if os.sys.byteorder != "little":
-        samples.byteswap()
-    mono = array.array("h")
-    for i in range(0, len(samples) - 1, 2):
-        mono.append((int(samples[i]) + int(samples[i + 1])) // 2)
-    if os.sys.byteorder != "little":
-        mono.byteswap()
-    return mono.tobytes(), rate
 
 
 async def _post_with_retry(
@@ -6143,555 +6224,23 @@ async def _post_with_retry(
 
 
 
-def _provider_enabled(name: str) -> bool:
-    return name in {"volcengine", "openai"}
+def _provider_enabled(name: str, *, kind: str = "TTS") -> bool:
+    # Local-native deployment deliberately rejects cloud speech providers.
+    return name == "voice_edge"
 
 
-def _volcengine_has_credentials() -> bool:
-    return bool(VOLCENGINE_API_KEY)
-
-
-def _volcengine_asr_headers(resource_id: str) -> dict[str, str]:
-    if not VOLCENGINE_API_KEY:
-        raise RuntimeError("VOLCENGINE_API_KEY is empty")
-    connect_id = str(uuid.uuid4())
-    return {
-        "X-Api-Key": VOLCENGINE_API_KEY,
-        "X-Api-Resource-Id": resource_id,
-        "X-Api-Connect-Id": connect_id,
-        # Kept for compatibility with current new-console examples.
-        "X-Api-Request-Id": connect_id,
-        "X-Api-Sequence": "-1",
-    }
-
-
-def _volcengine_tts_headers(resource_id: str) -> dict[str, str]:
-    if not VOLCENGINE_API_KEY:
-        raise RuntimeError("VOLCENGINE_API_KEY is empty")
-    return {
-        "X-Api-Key": VOLCENGINE_API_KEY,
-        "X-Api-Resource-Id": resource_id,
-        "X-Api-Connect-Id": str(uuid.uuid4()),
-        "X-Control-Require-Usage-Tokens-Return": "*",
-    }
-
-
-
-
-# Volcengine Streaming ASR V1 binary framing.
-_VOLC_ASR_FULL_CLIENT_HEADER = bytes((0x11, 0x10, 0x11, 0x00))
-_VOLC_ASR_AUDIO_HEADER = bytes((0x11, 0x20, 0x01, 0x00))
-_VOLC_ASR_AUDIO_LAST_HEADER = bytes((0x11, 0x22, 0x01, 0x00))
-
-_VOLC_ASR_MSG_FULL_SERVER = 0x09
-_VOLC_ASR_MSG_ERROR = 0x0F
-
-
-def _volc_asr_full_request_packet(payload: dict[str, Any]) -> bytes:
-    raw = json.dumps(
-        payload,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    compressed = gzip.compress(raw)
-    return (
-        _VOLC_ASR_FULL_CLIENT_HEADER
-        + struct.pack(">I", len(compressed))
-        + compressed
-    )
-
-
-def _volc_asr_audio_packet(audio: bytes, *, last: bool) -> bytes:
-    compressed = gzip.compress(audio)
-    header = _VOLC_ASR_AUDIO_LAST_HEADER if last else _VOLC_ASR_AUDIO_HEADER
-    return header + struct.pack(">I", len(compressed)) + compressed
-
-
-def _volc_asr_parse_frame(data: bytes) -> dict[str, Any]:
-    if len(data) < 4:
-        raise RuntimeError(f"Volcengine ASR short frame: {len(data)} bytes")
-
-    version = data[0] >> 4
-    header_words = data[0] & 0x0F
-    header_size = header_words * 4
-    msg_type = data[1] >> 4
-    flags = data[1] & 0x0F
-    serialization = data[2] >> 4
-    compression = data[2] & 0x0F
-
-    if version != 1 or header_size < 4 or header_size > len(data):
-        raise RuntimeError(
-            f"Volcengine ASR bad header version={version} size={header_size}"
-        )
-
-    pos = header_size
-    result: dict[str, Any] = {
-        "msg_type": msg_type,
-        "flags": flags,
-        "sequence": None,
-        "payload": None,
-        "is_last": flags in (0x02, 0x03),
-        "error_code": None,
-    }
-
-    if msg_type == _VOLC_ASR_MSG_ERROR:
-        if pos + 8 > len(data):
-            raise RuntimeError("Volcengine ASR malformed error frame")
-        error_code = struct.unpack_from(">I", data, pos)[0]
-        pos += 4
-        payload_size = struct.unpack_from(">I", data, pos)[0]
-        pos += 4
-        payload = data[pos:pos + payload_size]
-        if compression == 1 and payload:
-            payload = gzip.decompress(payload)
-        result["error_code"] = error_code
-        result["payload"] = _volc_decode_json_or_text(payload)
-        return result
-
-    if msg_type != _VOLC_ASR_MSG_FULL_SERVER:
-        result["payload"] = data[pos:]
-        return result
-
-    # Sequence exists only when the positive/negative sequence flag is set.
-    if flags in (0x01, 0x03):
-        if pos + 4 > len(data):
-            raise RuntimeError("Volcengine ASR malformed response sequence")
-        result["sequence"] = struct.unpack_from(">i", data, pos)[0]
-        pos += 4
-
-    if pos + 4 > len(data):
-        raise RuntimeError("Volcengine ASR malformed response payload length")
-    payload_size = struct.unpack_from(">I", data, pos)[0]
-    pos += 4
-
-    if pos + payload_size > len(data):
-        raise RuntimeError(
-            f"Volcengine ASR truncated payload size={payload_size} "
-            f"remaining={len(data)-pos}"
-        )
-
-    payload = data[pos:pos + payload_size]
-    if compression == 1 and payload:
-        payload = gzip.decompress(payload)
-
-    if serialization == 1:
-        result["payload"] = _volc_decode_json_or_text(payload)
-    else:
-        result["payload"] = payload
-    return result
-
-
-def _volc_asr_extract_text(body: Any) -> tuple[str, bool]:
-    if not isinstance(body, dict):
-        return "", False
-    result = body.get("result") or {}
-    if not isinstance(result, dict):
-        return "", False
-
-    text = str(result.get("text", "") or "").strip()
-    definite = False
-
-    utterances = result.get("utterances") or []
-    if isinstance(utterances, list):
-        definite = any(
-            isinstance(item, dict) and bool(item.get("definite"))
-            for item in utterances
-        )
-
-    return text, definite
-
-
-async def volcengine_transcribe(wav_bytes: bytes) -> str:
-    """Doubao Streaming ASR 2.0 over optimized bidirectional WebSocket.
-
-    The StickS3 currently sends a complete PTT utterance to Mini. Mini converts
-    that WAV back to PCM16 and feeds it to the streaming service in 200 ms
-    packets. This is intentionally server-side only, so no firmware reflash is
-    needed for the ASR 2.0 migration.
-    """
-    pcm, rate = wav_to_pcm16_mono(wav_bytes)
-    if rate != MIC_RATE:
-        raise RuntimeError(
-            f"Volcengine ASR requires {MIC_RATE} Hz PCM; got {rate} Hz"
-        )
-    if not pcm:
-        raise RuntimeError("Volcengine ASR received empty PCM")
-
-    chunk_bytes = max(
-        2,
-        int(MIC_RATE * MIC_SAMPLE_WIDTH * VOLCENGINE_ASR_CHUNK_MS / 1000),
-    )
-    chunk_bytes -= chunk_bytes % 2
-    chunks = [
-        pcm[pos:pos + chunk_bytes]
-        for pos in range(0, len(pcm), chunk_bytes)
-    ]
-
-    headers = _volcengine_asr_headers(VOLCENGINE_ASR_RESOURCE_ID)
-    request = {
-        "user": {
-            "uid": "home-ai-agent",
-            "platform": "macos",
-            "app_version": "p0-a3.6",
-        },
-        "audio": {
-            "format": "pcm",
-            "codec": "raw",
-            "rate": MIC_RATE,
-            "bits": 16,
-            "channel": 1,
-        },
-        "request": {
-            "model_name": "bigmodel",
-            "enable_nonstream": VOLCENGINE_ASR_ENABLE_NONSTREAM,
-            "enable_itn": True,
-            "enable_punc": True,
-            "enable_ddc": False,
-            "show_utterances": True,
-            "result_type": "full",
-            "enable_accelerate_text": False,
-            "end_window_size": VOLCENGINE_ASR_END_WINDOW_MS,
-            "force_to_speech_time": VOLCENGINE_ASR_FORCE_TO_SPEECH_MS,
-        },
-    }
-
-    best_text = ""
-    final_text = ""
-    logid = ""
-
-    try:
-        async with websockets.connect(
-            VOLCENGINE_ASR_ENDPOINT,
-            additional_headers=headers,
-            ping_interval=None,
-            open_timeout=VOLCENGINE_ASR_CONNECT_TIMEOUT,
-            close_timeout=2,
-            max_size=None,
-        ) as ws:
-            # Capture response log id if the installed websockets version exposes it.
-            response = getattr(ws, "response", None)
-            response_headers = getattr(response, "headers", None)
-            if response_headers is not None:
-                logid = str(response_headers.get("X-Tt-Logid", "") or "")
-            if logid:
-                print(f"[ASR:volcengine] connected logid={logid}")
-
-            await ws.send(_volc_asr_full_request_packet(request))
-
-            sender_done = asyncio.Event()
-
-            async def sender() -> None:
-                try:
-                    for idx, chunk in enumerate(chunks):
-                        is_last = idx == len(chunks) - 1
-                        await ws.send(_volc_asr_audio_packet(chunk, last=is_last))
-                        if not is_last and VOLCENGINE_ASR_SEND_INTERVAL_MS > 0:
-                            await asyncio.sleep(
-                                VOLCENGINE_ASR_SEND_INTERVAL_MS / 1000.0
-                            )
-                finally:
-                    sender_done.set()
-
-            send_task = asyncio.create_task(sender())
-
-            try:
-                while True:
-                    try:
-                        raw = await asyncio.wait_for(
-                            ws.recv(),
-                            timeout=VOLCENGINE_ASR_FINAL_TIMEOUT,
-                        )
-                    except asyncio.TimeoutError as exc:
-                        if best_text:
-                            print(
-                                "[ASR:volcengine] final timeout; "
-                                "using best available transcript"
-                            )
-                            final_text = best_text
-                            break
-                        raise RuntimeError(
-                            f"Volcengine ASR final timeout "
-                            f"({VOLCENGINE_ASR_FINAL_TIMEOUT:.0f}s) "
-                            f"logid={logid}"
-                        ) from exc
-
-                    if isinstance(raw, str):
-                        # Current ASR protocol is binary. Keep text frames for debug.
-                        try:
-                            body = json.loads(raw)
-                        except json.JSONDecodeError:
-                            body = {"text_frame": raw}
-                        text, definite = _volc_asr_extract_text(body)
-                        if text:
-                            best_text = text
-                        if definite:
-                            final_text = text or best_text
-                        continue
-
-                    frame = _volc_asr_parse_frame(bytes(raw))
-
-                    if frame["msg_type"] == _VOLC_ASR_MSG_ERROR:
-                        raise RuntimeError(
-                            f"Volcengine ASR error code={frame['error_code']} "
-                            f"logid={logid} payload={frame['payload']}"
-                        )
-
-                    body = frame.get("payload")
-                    text, definite = _volc_asr_extract_text(body)
-                    if text:
-                        best_text = text
-                    if definite and text:
-                        final_text = text
-
-                    if frame.get("is_last"):
-                        if not final_text:
-                            final_text = best_text
-                        break
-            finally:
-                await send_task
-
-    except websockets.InvalidStatus as exc:
-        raise RuntimeError(
-            f"Volcengine ASR WebSocket handshake failed "
-            f"resource={VOLCENGINE_ASR_RESOURCE_ID}: {exc}"
-        ) from exc
-
-    transcript = (final_text or best_text).strip()
-    if not transcript:
-        raise RuntimeError(
-            f"Volcengine ASR returned empty transcript logid={logid or 'unknown'}"
-        )
-    return transcript
-
-
-# Volcengine V3 binary protocol constants for unidirectional WebSocket TTS.
-_VOLC_TTS_HEADER_SEND_TEXT = bytes((0x11, 0x10, 0x10, 0x00))
-_VOLC_TTS_HEADER_WITH_EVENT = bytes((0x11, 0x14, 0x10, 0x00))
-_VOLC_TTS_MSG_FULL_SERVER = 0x94
-_VOLC_TTS_MSG_AUDIO_ONLY = 0xB4
-_VOLC_TTS_MSG_ERROR = 0xF0
-
-_VOLC_TTS_EVENT_FINISH_CONNECTION = 2
-_VOLC_TTS_EVENT_CONNECTION_FINISHED = 52
-_VOLC_TTS_EVENT_SESSION_FINISHED = 152
-_VOLC_TTS_EVENT_SESSION_FAILED = 153
-_VOLC_TTS_EVENT_AUDIO = 352
-
-
-def _volc_tts_send_text_packet(payload: dict[str, Any]) -> bytes:
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return _VOLC_TTS_HEADER_SEND_TEXT + struct.pack(">I", len(raw)) + raw
-
-
-def _volc_tts_finish_packet() -> bytes:
-    payload = b"{}"
-    return (
-        _VOLC_TTS_HEADER_WITH_EVENT
-        + struct.pack(">i", _VOLC_TTS_EVENT_FINISH_CONNECTION)
-        + struct.pack(">I", len(payload))
-        + payload
-    )
-
-
-def _volc_read_lp(data: bytes, pos: int) -> tuple[bytes, int]:
-    if pos + 4 > len(data):
-        raise RuntimeError("Volcengine TTS malformed frame: missing length prefix")
-    size = struct.unpack_from(">I", data, pos)[0]
-    pos += 4
-    end = pos + size
-    if end > len(data):
-        raise RuntimeError(
-            f"Volcengine TTS malformed frame: payload size={size} remaining={len(data)-pos}"
-        )
-    return data[pos:end], end
-
-
-def _volc_decode_json_or_text(raw: bytes) -> Any:
-    if not raw:
-        return None
-    text = raw.decode("utf-8", errors="replace")
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return text
-
-
-def _volc_tts_parse_frame(data: bytes) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "msg_type": 0,
-        "event": 0,
-        "session_id": "",
-        "connection_id": "",
-        "payload": None,
-        "audio": b"",
-        "error_code": 0,
-    }
-    if len(data) < 4:
-        raise RuntimeError(f"Volcengine TTS short frame: {len(data)} bytes")
-
-    msg_type = data[1]
-    result["msg_type"] = msg_type
-    pos = 4
-
-    if msg_type == _VOLC_TTS_MSG_ERROR:
-        if pos + 4 > len(data):
-            raise RuntimeError("Volcengine TTS malformed error frame")
-        error_code = struct.unpack_from(">i", data, pos)[0]
-        pos += 4
-        raw, pos = _volc_read_lp(data, pos)
-        result["error_code"] = error_code
-        result["event"] = error_code
-        result["payload"] = _volc_decode_json_or_text(raw)
-        return result
-
-    if pos + 4 > len(data):
-        raise RuntimeError("Volcengine TTS malformed server frame: missing event")
-    event = struct.unpack_from(">i", data, pos)[0]
-    pos += 4
-    result["event"] = event
-
-    if event == _VOLC_TTS_EVENT_CONNECTION_FINISHED:
-        raw, pos = _volc_read_lp(data, pos)
-        result["connection_id"] = raw.decode("utf-8", errors="replace")
-        if pos < len(data):
-            raw, pos = _volc_read_lp(data, pos)
-            result["payload"] = _volc_decode_json_or_text(raw)
-        return result
-
-    raw, pos = _volc_read_lp(data, pos)
-    result["session_id"] = raw.decode("utf-8", errors="replace")
-
-    if msg_type == _VOLC_TTS_MSG_AUDIO_ONLY:
-        raw, pos = _volc_read_lp(data, pos)
-        result["audio"] = raw
-        return result
-
-    if msg_type == _VOLC_TTS_MSG_FULL_SERVER:
-        if pos < len(data):
-            raw, pos = _volc_read_lp(data, pos)
-            result["payload"] = _volc_decode_json_or_text(raw)
-        return result
-
-    return result
-
-
-async def volcengine_tts_pcm(text: str) -> tuple[bytes, int]:
-    """Doubao V3 unidirectional WebSocket TTS -> raw PCM16 mono."""
-    if VOLCENGINE_TTS_SAMPLE_RATE not in {
-        8000, 16000, 22050, 24000, 32000, 44100, 48000
-    }:
-        raise RuntimeError(
-            f"Unsupported VOLCENGINE_TTS_SAMPLE_RATE={VOLCENGINE_TTS_SAMPLE_RATE}"
-        )
-    if not text.strip():
-        raise RuntimeError("TTS text is empty")
-    if not VOLCENGINE_TTS_VOICE:
-        raise RuntimeError("VOLCENGINE_TTS_VOICE is empty")
-
-    headers = _volcengine_tts_headers(VOLCENGINE_TTS_RESOURCE_ID)
-    payload = {
-        "user": {"uid": "home-ai-agent"},
-        "req_params": {
-            "speaker": VOLCENGINE_TTS_VOICE,
-            "audio_params": {
-                "format": "pcm",
-                "sample_rate": VOLCENGINE_TTS_SAMPLE_RATE,
-                "speech_rate": VOLCENGINE_TTS_SPEECH_RATE,
-                "loudness_rate": VOLCENGINE_TTS_LOUDNESS_RATE,
-            },
-            "text": text[:600],
-        },
-    }
-
-    chunks: list[bytes] = []
-    session_id = ""
-
-    try:
-        async with websockets.connect(
-            VOLCENGINE_TTS_ENDPOINT,
-            additional_headers=headers,
-            ping_interval=None,
-            open_timeout=VOLCENGINE_TTS_CONNECT_TIMEOUT,
-            close_timeout=2,
-            max_size=None,
-        ) as ws:
-            await ws.send(_volc_tts_send_text_packet(payload))
-
-            while True:
-                try:
-                    raw = await asyncio.wait_for(
-                        ws.recv(),
-                        timeout=VOLCENGINE_TTS_SESSION_TIMEOUT,
-                    )
-                except asyncio.TimeoutError as exc:
-                    raise RuntimeError(
-                        f"Volcengine TTS idle timeout "
-                        f"({VOLCENGINE_TTS_SESSION_TIMEOUT:.0f}s)"
-                    ) from exc
-
-                if isinstance(raw, str):
-                    print(f"[TTS:volcengine] unexpected text frame: {raw[:300]}")
-                    continue
-
-                frame = _volc_tts_parse_frame(bytes(raw))
-                if frame["session_id"] and not session_id:
-                    session_id = str(frame["session_id"])
-
-                if frame["msg_type"] == _VOLC_TTS_MSG_ERROR:
-                    raise RuntimeError(
-                        f"Volcengine TTS error code={frame['error_code']} "
-                        f"resource={VOLCENGINE_TTS_RESOURCE_ID} "
-                        f"speaker={VOLCENGINE_TTS_VOICE} "
-                        f"payload={frame['payload']}"
-                    )
-
-                event = int(frame["event"])
-                if event == _VOLC_TTS_EVENT_SESSION_FAILED:
-                    raise RuntimeError(
-                        f"Volcengine TTS SessionFailed "
-                        f"session={session_id} payload={frame['payload']}"
-                    )
-
-                if event == _VOLC_TTS_EVENT_AUDIO and frame["audio"]:
-                    chunks.append(bytes(frame["audio"]))
-
-                if event == _VOLC_TTS_EVENT_SESSION_FINISHED:
-                    try:
-                        await ws.send(_volc_tts_finish_packet())
-                    except Exception:
-                        pass
-                    break
-
-    except websockets.InvalidStatus as exc:
-        raise RuntimeError(
-            f"Volcengine TTS WebSocket handshake failed: {exc}"
-        ) from exc
-
-    pcm = b"".join(chunks)
-    if len(pcm) % 2:
-        pcm = pcm[:-1]
-    if not pcm:
-        raise RuntimeError(
-            f"Volcengine TTS returned no PCM audio session={session_id or 'unknown'}"
-        )
-    return pcm, VOLCENGINE_TTS_SAMPLE_RATE
 
 
 async def transcribe_with_provider(provider: str, wav_bytes: bytes) -> str:
-    if provider == "volcengine":
-        return await volcengine_transcribe(wav_bytes)
-    if provider == "openai":
-        return await openai_transcribe(wav_bytes)
-    raise RuntimeError(f"Unknown ASR provider: {provider}")
+    if provider == "voice_edge":
+        return await voice_edge_asr(wav_bytes, VOICE_EDGE_SETTINGS)
+    raise RuntimeError(f"Local-native profile rejects ASR provider: {provider}")
 
 
 async def synthesize_with_provider(provider: str, text: str) -> tuple[bytes, int]:
-    if provider == "volcengine":
-        return await volcengine_tts_pcm(text)
-    if provider == "openai":
-        wav_bytes = await openai_tts_wav(text)
-        return wav_to_pcm16_mono(wav_bytes)
-    raise RuntimeError(f"Unknown TTS provider: {provider}")
+    if provider == "voice_edge":
+        return await voice_edge_tts_pcm(text, VOICE_EDGE_SETTINGS)
+    raise RuntimeError(f"Local-native profile rejects TTS provider: {provider}")
 
 
 async def transcribe_audio(wav_bytes: bytes) -> tuple[str, str]:
@@ -6727,25 +6276,6 @@ async def synthesize_speech(text: str) -> tuple[bytes, int, str]:
         return pcm, rate, TTS_FALLBACK
 
 
-async def openai_transcribe(wav_bytes: bytes) -> str:
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY is empty")
-    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
-    files = {"file": ("utterance.wav", wav_bytes, "audio/wav")}
-    data = {
-        "model": OPENAI_TRANSCRIBE_MODEL,
-        "language": "zh",
-        "prompt": "家庭AI助手语音。可能包含游戏名称、股票、黄金、空调、小米智能家居等词汇。",
-    }
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await _post_with_retry(
-            client,
-            "https://api.openai.com/v1/audio/transcriptions",
-            headers=headers,
-            files=files,
-            data=data,
-        )
-        return str(r.json().get("text", "")).strip()
 
 
 def build_agent_prompt(
@@ -6965,29 +6495,234 @@ async def openclaw_chat(
             notification_state.voice_inflight = max(0, notification_state.voice_inflight - 1)
 
 
-async def openai_tts_wav(text: str) -> bytes:
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY is empty")
-    headers = {
-        "Authorization": f"Bearer {OPENAI_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": OPENAI_TTS_MODEL,
-        "voice": OPENAI_TTS_VOICE,
-        "input": text[:4096],
-        "response_format": "wav",
-        "instructions": OPENAI_TTS_INSTRUCTIONS,
-        "speed": OPENAI_TTS_SPEED,
-    }
-    async with httpx.AsyncClient(timeout=120) as client:
-        r = await _post_with_retry(
-            client,
-            "https://api.openai.com/v1/audio/speech",
-            headers=headers,
-            json=payload,
+
+async def _send_dynamic_voice_pcm(
+    source: ClientSession,
+    speaker: ClientSession,
+    pcm_parts: Any,
+    on_first_play: Any,
+) -> ClientSession:
+    """Gateway-only dynamic PCM speaker mode, using the verified Dock protocol.
+
+    Unlike the R2 whole-reply join, the first two segments are sent as soon as
+    enough audio has been synthesized. Following segments refill released slots
+    while Vivian/OpenClaw continue working. Final marker uses native 24kHz.
+    The sink NEVER switches mid-reply, and there is no automatic agent retry.
+    """
+    if not _is_speaker_session(speaker):
+        raise RuntimeError("dynamic voice mode requires a bound network speaker")
+    rate = 24000
+    chunk_bytes = _tts_chunk_bytes_for_session(speaker)
+    pace_every, pace_sec = _tts_pacing_for_session(speaker)
+    max_bytes = _tts_segment_max_bytes_for_session(speaker)
+    segment_seconds = min(4.0, max_bytes / float(rate * 2))
+
+    speaker.playback_sequence_active = True
+    speaker.playback_total_segments = AMBIENT_STREAM_TOTAL_SENTINEL
+    speaker.playback_completed_segments = 0
+    speaker.playback_done_event.clear()
+    speaker.playback_error_event.clear()
+    speaker.playback_slot_ready_event.clear()
+    index = 1
+    sent = 0
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    async def emit(pcm: bytes, total: int = AMBIENT_STREAM_TOTAL_SENTINEL):
+        nonlocal index, sent
+        if not pcm or len(pcm) % 2:
+            raise StreamVoiceError("invalid dynamic PCM segment")
+        await _send_pcm_segment(
+            speaker, pcm, rate, index=index, total=total,
+            chunk_bytes=chunk_bytes,
+            pace_every_chunks=pace_every, pace_sec=pace_sec,
         )
-        return r.content
+        index += 1
+        sent += 1
+
+    try:
+        # The first segment can be shorter than four seconds (short answers).
+        # Always prefill two real queue slots before entering refill mode.
+        blocks = iter_continuous_pcm_blocks(
+            pcm_parts, rate=rate, segment_seconds=segment_seconds,
+        ).__aiter__()
+        # Python 3.9 compatibility: builtin anext() was added in 3.10.
+        # Use the asynchronous iterator protocol directly instead.
+        try:
+            first = await blocks.__anext__()
+        except StopAsyncIteration as exc:
+            raise StreamVoiceError("empty dynamic PCM stream") from exc
+        try:
+            second = await blocks.__anext__()
+        except StopAsyncIteration:
+            second = None
+        if second is None:
+            # A single short utterance still needs two slot-compatible pieces.
+            middle = ((len(first) // 4) * 2)
+            if middle > 0 and len(first) - middle > 0:
+                first, second = first[:middle], first[middle:]
+            else:
+                second = b"\x00\x00" * 4800  # 200ms native 24k silence
+
+        if speaker is not source:
+            await send_state(source.ws, "speaking")
+        await emit(first)
+        await emit(second)
+        on_first_play()
+        print(f"[VOICE-DYNAMIC] prefill=2 rate={rate} "
+              f"speaker={speaker.device_id} elapsed_ms={int((loop.time()-started)*1000)}")
+
+        async for pcm in blocks:
+            await _wait_tts_event(speaker, "slot", 20.0)
+            speaker.playback_slot_ready_event.clear()
+            await emit(pcm)
+
+        # Last actual phrase was sent with the sentinel. Finalize by reusing
+        # the standalone-proven last-index replacement, after a slot is free.
+        if not speaker.playback_slot_ready_event.is_set():
+            await _wait_tts_event(speaker, "slot", 20.0)
+        speaker.playback_slot_ready_event.clear()
+        speaker.playback_total_segments = index
+        speaker.playback_done_event.clear()
+        await emit(b"\x00\x00" * 960, total=index)  # 40ms end marker
+        await _wait_tts_event(speaker, "done", 30.0)
+        print(f"[VOICE-DYNAMIC] PASS speaker={speaker.device_id} "
+              f"segments={sent} elapsed_ms={int((loop.time()-started)*1000)}")
+        return speaker
+    finally:
+        speaker.playback_sequence_active = False
+
+
+async def openclaw_stream_and_speak(
+    source: ClientSession,
+    transcript: str,
+    context: dict[str, Any],
+) -> tuple[str, ClientSession, bytes, int, dict[str, int]]:
+    """Companion-only opt-in: read SSE while Vivian synthesizes and plays.
+
+    The stable OpenClaw user, notification turn fence, fixed audio sink and
+    native 24kHz terminal protocol match the existing non-streaming path.
+    The agent request is *never* retried after a streaming failure, because
+    tool actions may already have happened upstream.
+    """
+    openclaw_user = source.openclaw_user
+    notification_target = _notification_target_for_user(openclaw_user)
+    session_key = (
+        notification_target[0] if notification_target is not None
+        else _openclaw_voice_session_key(openclaw_user)
+    )
+    notification_state = None
+    if notification_target is not None:
+        notification_state = _notification_state(
+            session_key,
+            source_device_id=notification_target[1],
+            openclaw_user=notification_target[2],
+        )
+        notification_state.voice_inflight += 1
+
+    headers = {"Content-Type": "application/json"}
+    if OPENCLAW_TOKEN:
+        headers["Authorization"] = f"Bearer {OPENCLAW_TOKEN}"
+    payload = {
+        "model": OPENCLAW_MODEL,
+        "user": openclaw_user,
+        "stream": True,
+        "messages": [{"role": "user", "content": build_agent_prompt(
+            transcript, enrich_info_context(context), device_id=source.device_id,
+        )}],
+    }
+
+    sink = _select_audio_sink(source)
+    mode = _audio_output_mode_for_device(source.device_id)
+    if sink is not source:
+        print(
+            f"[AUDIO-ROUTE] source={source.device_id} mode={mode} "
+            f"-> speaker={sink.device_id} priority={sink.audio_priority}"
+        )
+    stream_started = time.perf_counter()
+    try:
+        async with _openclaw_http_client(OPENCLAW_CHAT_TIMEOUT_SEC) as http_client:
+            # This is intentionally one request, with no _post_with_retry.
+            async with http_client.stream(
+                "POST", f"{OPENCLAW_BASE_URL}/v1/chat/completions",
+                headers=headers, json=payload,
+            ) as response:
+                response.raise_for_status()
+                if "text/event-stream" not in response.headers.get("Content-Type", "").lower():
+                    raise StreamVoiceError("OpenClaw did not return SSE text/event-stream")
+
+                async with voice_edge_tts_batch_client(VOICE_EDGE_SETTINGS) as tts_client:
+                    async def synthesize(phrase: str) -> tuple[bytes, int]:
+                        return await voice_edge_tts_piece_pcm(
+                            phrase, VOICE_EDGE_SETTINGS, client=tts_client,
+                        )
+
+                    async def play(pcm: bytes, rate: int, is_first: bool) -> None:
+                        nonlocal sink
+                        if is_first and sink is not source:
+                            await send_state(source.ws, "speaking")
+                        sink = await _send_pcm_to_fixed_reply_sink(
+                            source, sink, pcm, rate, mode=mode,
+                            emit_local_state=is_first,
+                        )
+
+                    dynamic = (
+                        OPENCLAW_VOICE_DYNAMIC_PLAYBACK
+                        and _is_speaker_session(sink)
+                    )
+
+                    async def play_dynamic(parts: Any, started_cb: Any) -> None:
+                        nonlocal sink
+                        sink = await _send_dynamic_voice_pcm(
+                            source, sink, parts, started_cb,
+                        )
+
+                    result = await process_streamed_voice(
+                        response.aiter_lines(), synthesize, play,
+                        max_chars=MAX_AGENT_CHARS,
+                        playback_mode=(
+                            "continuous" if dynamic else (
+                                "smooth" if OPENCLAW_VOICE_SMOOTH_PLAYBACK
+                                else "incremental"
+                            )
+                        ),
+                        play_continuous=play_dynamic if dynamic else None,
+                    )
+
+        # Fence only the committed full reply. Retain the full-text digest
+        # because OpenClaw history uses its original, untruncated answer.
+        if notification_target is not None:
+            _register_voice_reply_suppression(result.full_text, session_key)
+            _register_voice_turn_fence(result.full_text, session_key)
+        print(
+            f"[VOICE-STREAM] first_delta={result.first_delta_ms}ms "
+            f"first_phrase={result.first_phrase_ms}ms "
+            f"first_pcm={result.first_pcm_ms}ms "
+            f"first_play_submit={result.first_play_submit_ms}ms "
+            f"model_done={result.model_done_ms}ms "
+            f"playback_done={result.playback_done_ms}ms "
+            f"tts_groups={result.phrase_count} playback_sequences={result.playback_sequences} "
+            f"mode={'continuous' if dynamic else ('smooth' if OPENCLAW_VOICE_SMOOTH_PLAYBACK else 'incremental')} sink={sink.device_id}"
+        )
+        return (
+            result.spoken_text, sink, result.pcm, result.sample_rate,
+            {
+                "first_ready_ms": result.first_pcm_ms or 0,
+                "pieces": result.phrase_count,
+                "model_done_ms": result.model_done_ms,
+                "first_play_submit_ms": result.first_play_submit_ms or 0,
+                "pipeline_ms": int((time.perf_counter() - stream_started) * 1000),
+            },
+        )
+    except BaseException as exc:
+        # Stream errors after partial speech must never trigger another agent
+        # run; report the failure through the existing assistant.error path.
+        print(f"[VOICE-STREAM-ERROR] no replay or retry error={type(exc).__name__}: {exc}")
+        raise
+    finally:
+        if notification_state is not None:
+            notification_state.voice_inflight = max(0, notification_state.voice_inflight - 1)
+
 
 
 def _find_quiet_pcm_cut(
@@ -7452,6 +7187,136 @@ async def send_pcm_to_routed_sink(
         return source
 
 
+async def _send_pcm_to_fixed_reply_sink(
+    source: ClientSession,
+    sink: ClientSession,
+    pcm: bytes,
+    sample_rate: int,
+    *,
+    mode: str,
+    emit_local_state: bool,
+) -> ClientSession:
+    """Send one locally synthesized phrase without reselecting the route.
+
+    A reply is pinned to the sink chosen before the first phrase. Explicit
+    network mode and Mini retain the existing reconnect policy. Auto mode may
+    fall back to the source once, exactly like send_pcm_to_routed_sink().
+    """
+    if sink is source:
+        if source.device_id == HOMEAI_MINI_DEVICE_ID:
+            raise RuntimeError(
+                "HomeAgentMini requires a bound NetworkSpeaker; local playback is disabled"
+            )
+        await send_pcm_for_playback(
+            source, pcm, sample_rate, emit_state=emit_local_state
+        )
+        return source
+
+    strict_network = (
+        source.device_id == HOMEAI_MINI_DEVICE_ID
+        or mode == "network"
+    )
+    if strict_network:
+        return await _send_network_pcm_with_recovery(sink, pcm, sample_rate)
+
+    try:
+        await send_pcm_for_playback(
+            sink, pcm, sample_rate, emit_state=False
+        )
+        return sink
+    except Exception as exc:
+        print(
+            f"[AUDIO-ROUTE-WARN] speaker={sink.device_id} failed in auto mode; "
+            f"fallback={source.device_id}: {type(exc).__name__}: {exc}"
+        )
+        await send_pcm_for_playback(
+            source, pcm, sample_rate, emit_state=False
+        )
+        return source
+
+
+async def synthesize_and_play_local_speech(
+    source: ClientSession,
+    text: str,
+) -> tuple[ClientSession, bytes, int, dict[str, int]]:
+    """Low-latency local Vivian pipeline using the unchanged device protocol.
+
+    The next phrase is synthesized while the current phrase is playing. This
+    preserves the existing ESP32 tts.start(bytes/segment_total) contract,
+    NetworkSpeaker reconnect semantics and routing while avoiding the old
+    "generate the entire answer before speaking" delay.
+    """
+    if TTS_PROVIDER != "voice_edge" or TTS_FALLBACK != "none":
+        raise RuntimeError("local speech pipeline requires strict voice_edge TTS")
+
+    pieces = split_text_low_latency(
+        text,
+        VOICE_EDGE_SETTINGS.first_chunk_chars,
+        VOICE_EDGE_SETTINGS.stream_chunk_chars,
+    )
+    sink = _select_audio_sink(source)
+    mode = _audio_output_mode_for_device(source.device_id)
+    if sink is not source:
+        print(
+            f"[AUDIO-ROUTE] source={source.device_id} mode={mode} "
+            f"-> speaker={sink.device_id} priority={sink.audio_priority}"
+        )
+        await send_state(source.ws, "speaking")
+
+    started = time.perf_counter()
+    first_ready_ms = 0
+    pcm_parts: list[bytes] = []
+    async with voice_edge_tts_batch_client(VOICE_EDGE_SETTINGS) as tts_client:
+        next_task: asyncio.Task[tuple[bytes, int]] | None = asyncio.create_task(
+            voice_edge_tts_piece_pcm(pieces[0], VOICE_EDGE_SETTINGS, client=tts_client)
+        )
+    
+        try:
+            for idx, piece in enumerate(pieces):
+                assert next_task is not None
+                pcm, rate = await next_task
+                if rate != 24000:
+                    raise RuntimeError(f"local Vivian sample rate drift: {rate}")
+                if idx == 0:
+                    first_ready_ms = int((time.perf_counter() - started) * 1000)
+                    print(
+                        f"[VOICE-EDGE-FAST] first_phrase_ready={first_ready_ms}ms "
+                        f"chars={len(piece)} bytes={len(pcm)} rate={rate}"
+                    )
+    
+                if idx + 1 < len(pieces):
+                    next_task = asyncio.create_task(
+                        voice_edge_tts_piece_pcm(pieces[idx + 1], VOICE_EDGE_SETTINGS, client=tts_client)
+                    )
+                else:
+                    next_task = None
+    
+                pcm_parts.append(pcm)
+                sink = await _send_pcm_to_fixed_reply_sink(
+                    source,
+                    sink,
+                    pcm,
+                    rate,
+                    mode=mode,
+                    emit_local_state=(idx == 0),
+                )
+                print(
+                    f"[VOICE-EDGE-FAST] phrase={idx + 1}/{len(pieces)} "
+                    f"chars={len(piece)} bytes={len(pcm)} sink={sink.device_id}"
+                )
+        except Exception:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+            raise
+    pipeline_ms = int((time.perf_counter() - started) * 1000)
+    pcm_all = b"".join(pcm_parts)
+    return sink, pcm_all, 24000, {
+        "first_ready_ms": first_ready_ms,
+        "pipeline_ms": pipeline_ms,
+        "pieces": len(pieces),
+    }
+
+
 def _reminder_session_available(
     session: ClientSession,
     target_device_id: str | None = None,
@@ -7532,13 +7397,16 @@ async def _deliver_reminder_to_device(
 
         spoken = _reminder_spoken_text(record.text)
         tts_started = time.perf_counter()
-        pcm, sample_rate, provider = await synthesize_speech(spoken)
+        sink, pcm, sample_rate, tts_stats = await synthesize_and_play_local_speech(
+            session, spoken
+        )
         tts_ms = int((time.perf_counter() - tts_started) * 1000)
         print(
-            f"[NOTIFY] TTS ready id={record.reminder_id} "
-            f"provider={provider} bytes={len(pcm)} ms={tts_ms}"
+            f"[NOTIFY] local TTS complete id={record.reminder_id} "
+            f"provider=voice_edge bytes={len(pcm)} rate={sample_rate} "
+            f"first_ready={tts_stats['first_ready_ms']}ms "
+            f"pipeline={tts_ms}ms pieces={tts_stats['pieces']}"
         )
-        sink = await send_pcm_to_routed_sink(session, pcm, sample_rate)
         print(
             f"[NOTIFY] device playback ACK id={record.reminder_id} "
             f"sink={sink.device_id}"
@@ -7828,11 +7696,7 @@ async def process_mini_wake_probe(session: ClientSession, pcm: bytes) -> None:
         wav_bytes = pcm_to_wav_bytes(pcm)
         try:
             transcript, asr_used = await transcribe_audio(wav_bytes)
-        except RuntimeError as exc:
-            if "Volcengine ASR returned empty transcript" in str(exc):
-                print(f"[WAKE-PROBE] no speech device={session.device_id}")
-                await send_json(session.ws, {"type": "wake.rejected", "text": ""})
-                return
+        except RuntimeError:
             raise
 
         accepted = _is_mini_wake_phrase(transcript)
@@ -7924,22 +7788,16 @@ async def process_utterance(session: ClientSession) -> None:
         asr_started = time.perf_counter()
         try:
             transcript, asr_used = await transcribe_audio(wav_bytes)
-        except RuntimeError as exc:
-            if "Volcengine ASR returned empty transcript" not in str(exc):
-                raise
-            # Short/noisy captures are normal in a room microphone. Treat an
-            # empty recognizer result as "nothing said", not a system failure.
-            if is_followup:
-                print(f"[FOLLOWUP] empty/no-speech candidate ignored device={session.device_id}")
-                session.followup.reset_chain("empty_asr")
-            else:
-                print(f"[ASR] empty/no-speech capture ignored device={session.device_id}")
+        except RuntimeError:
+            raise
+        asr_ms = int((time.perf_counter() - asr_started) * 1000)
+        print(f"[ASR:{asr_used}] {transcript}")
+        if is_semantically_empty_utterance(transcript):
+            print("[ASR-FILTER] silence/punctuation-only transcript ignored")
             session.followup_candidate_authorized = False
             session.processing = False
             await send_state(session.ws, "idle")
             return
-        asr_ms = int((time.perf_counter() - asr_started) * 1000)
-        print(f"[ASR:{asr_used}] {transcript}")
         if not transcript:
             session.followup_candidate_authorized = False
             session.processing = False
@@ -7949,11 +7807,28 @@ async def process_utterance(session: ClientSession) -> None:
 
         await send_json(session.ws, {"type": "asr.result", "text": transcript})
 
+        quick_action: str | None = None
         if is_followup:
-            decision, reason = await _judge_followup_context(session, transcript)
+            quick_action = followup_quick_action(
+                transcript,
+                has_context=bool(session.followup.turns),
+                has_replay_audio=_voice_replay_available(session),
+                estimated_snr_db=level["snr_db"],
+                recent_turns=session.followup.context_payload(),
+            )
+            judge_started = time.perf_counter()
+            if quick_action is not None:
+                decision, reason = "continue", f"local_quick:{quick_action}"
+                print(
+                    f"[FOLLOWUP-FAST] action={quick_action} "
+                    f"snr={level['snr_db']:.1f}dB text={transcript!r}"
+                )
+            else:
+                decision, reason = await _judge_followup_context(session, transcript)
+            judge_ms = int((time.perf_counter() - judge_started) * 1000)
             print(
                 f"[FOLLOWUP-JUDGE] decision={decision} reason={reason!r} "
-                f"text={transcript!r}"
+                f"elapsed={judge_ms}ms text={transcript!r}"
             )
             if decision != "continue":
                 session.followup.reset_chain("judge_ignore")
@@ -8003,28 +7878,53 @@ async def process_utterance(session: ClientSession) -> None:
             if glass2_result is not None:
                 answer, pending_glass2_target = glass2_result
                 local_command = "glass2-display"
+        # Exact replay uses already approved 24kHz PCM, so no OpenClaw request
+        # and no second Vivian inference are needed. No shared audio cache.
+        replay_cached = False
+        if answer is None and _voice_replay_available(session):
+            replay_action = quick_action if is_followup else followup_quick_action(
+                transcript, has_context=True, has_replay_audio=True,
+                estimated_snr_db=level["snr_db"],
+            )
+            if replay_action == "repeat":
+                answer = session.last_spoken_text
+                replay_cached = True
+                local_command = "repeat-cached"
+                print(f"[VOICE-REPLAY] hit bytes={len(session.last_spoken_pcm)}")
         if answer is None:
             print(
                 f"[STAGE] OpenClaw begin url={OPENCLAW_BASE_URL}/v1/chat/completions "
                 f"model={OPENCLAW_MODEL} device={session.device_id} "
                 f"user={session.openclaw_user}"
             )
-            answer = await openclaw_chat(
-                transcript,
-                session.context,
-                openclaw_user=session.openclaw_user,
-                device_id=session.device_id,
-            )
-            print("[STAGE] OpenClaw returned")
+            if OPENCLAW_VOICE_INCREMENTAL:
+                print("[VOICE-STREAM] enabled for companion turn")
+                answer, stream_sink, stream_pcm, stream_rate, stream_stats = (
+                    await openclaw_stream_and_speak(session, transcript, session.context)
+                )
+                print("[STAGE] OpenClaw stream and Vivian playback complete")
+            else:
+                answer = await openclaw_chat(
+                    transcript,
+                    session.context,
+                    openclaw_user=session.openclaw_user,
+                    device_id=session.device_id,
+                )
+                print("[STAGE] OpenClaw returned")
         elif local_command == "audio-route":
             print(f"[AUDIO-ROUTE-VOICE] handled locally transcript={transcript!r}")
         elif local_command == "glass2-display":
             print(f"[GLASS2-VOICE] handled locally transcript={transcript!r}")
         elif local_command == "ambient":
             print(f"[AMBIENT-VOICE] handled locally transcript={transcript!r}")
+        elif local_command == "repeat-cached":
+            print(f"[VOICE-REPLAY] played-from-cache without OpenClaw or TTS")
         else:
             print(f"[VOLUME-VOICE] handled locally transcript={transcript!r}")
         agent_ms = int((time.perf_counter() - agent_started) * 1000)
+        if OPENCLAW_VOICE_INCREMENTAL and local_command == "":
+            # Avoid reporting the complete audio-playback time as model compute.
+            agent_ms = stream_stats["model_done_ms"]
         print(f"[AGENT] answer_chars={len(answer)}")
         _vlog(f"[AGENT-TEXT] {answer}")
         _best_effort_write_text(HOMEAI_DEBUG_DIR / "latest_answer.txt", answer + "\n")
@@ -8034,21 +7934,57 @@ async def process_utterance(session: ClientSession) -> None:
         # Main replies use Main's selected local/network route; Mini replies use
         # its Dock Speaker. Only KitchenTerminal's own Q&A path writes Kitchen
         # audio events. A word such as “厨房” can never reroute a companion TTS.
-        print(f"[STAGE] TTS begin provider={TTS_PROVIDER} target=routed-sink")
+        if OPENCLAW_VOICE_INCREMENTAL and local_command == "":
+            print("[STAGE] Incremental Vivian completed while OpenClaw streamed")
+        else:
+            print(f"[STAGE] Local TTS begin provider={TTS_PROVIDER} target=routed-sink native=24k")
         tts_started = time.perf_counter()
-        pcm_out, sample_rate, tts_used = await synthesize_speech(answer)
-        print("[STAGE] TTS returned")
-        tts_ms = int((time.perf_counter() - tts_started) * 1000)
+        if replay_cached:
+            pcm_out = session.last_spoken_pcm
+            sample_rate = session.last_spoken_rate
+            sink = await send_pcm_to_routed_sink(session, pcm_out, sample_rate)
+            tts_stats = {"first_ready_ms": 0, "pieces": 0}
+            print("[VOICE-REPLAY] completed cached-native-24k playback")
+        elif answer is not None and local_command == "" and OPENCLAW_VOICE_INCREMENTAL:
+            # Audio was synthesized and played *during* SSE reception.
+            sink, pcm_out, sample_rate, tts_stats = (
+                stream_sink, stream_pcm, stream_rate, stream_stats
+            )
+            print("[VOICE-STREAM] playback already completed; do not replay audio")
+            _cache_successful_spoken_reply(session, answer, pcm_out, sample_rate)
+        else:
+            sink, pcm_out, sample_rate, tts_stats = await synthesize_and_play_local_speech(
+                session, answer
+            )
+            _cache_successful_spoken_reply(session, answer, pcm_out, sample_rate)
+        tts_pipeline_ms = int((time.perf_counter() - tts_started) * 1000)
         wav_out = pcm_to_wav_bytes(pcm_out, sample_rate)
         _best_effort_write_bytes(HOMEAI_DEBUG_DIR / "latest_tts.wav", wav_out)
 
         total_ms = int((time.perf_counter() - turn_started) * 1000)
-        print(f"[TTS:{tts_used}] {len(pcm_out)} bytes @ {sample_rate} Hz")
-        print(
-            f"[LATENCY] asr={asr_ms}ms agent={agent_ms}ms "
-            f"tts={tts_ms}ms total_before_playback={total_ms}ms"
-        )
-        sink = await send_pcm_to_routed_sink(session, pcm_out, sample_rate)
+        if "model_done_ms" in tts_stats:
+            first_audio_ready_total = asr_ms + tts_stats["first_ready_ms"]
+        else:
+            first_audio_ready_total = asr_ms + agent_ms + tts_stats["first_ready_ms"]
+        if replay_cached:
+            print(f"[TTS:CACHED-REPLAY] {len(pcm_out)} bytes @ {sample_rate} Hz inference=skipped")
+        else:
+            print(f"[TTS:voice_edge] {len(pcm_out)} bytes @ {sample_rate} Hz pieces={tts_stats['pieces']}")
+        if "model_done_ms" in tts_stats:
+            print(
+                f"[LATENCY-STREAM] asr={asr_ms}ms "
+                f"agent_model_done={tts_stats['model_done_ms']}ms "
+                f"first_play_submit={tts_stats['first_play_submit_ms']}ms "
+                f"first_audio_pcm_ready~={first_audio_ready_total}ms "
+                f"turn_total={total_ms}ms"
+            )
+        if "model_done_ms" not in tts_stats:
+            print(
+                f"[LATENCY] asr={asr_ms}ms agent={agent_ms}ms "
+                f"tts_first_ready={tts_stats['first_ready_ms']}ms "
+                f"to_first_audio_ready~={first_audio_ready_total}ms "
+                f"tts_play_pipeline={tts_pipeline_ms}ms turn_total={total_ms}ms"
+            )
         print(f"[AUDIO-ROUTE] reply complete source={session.device_id} sink={sink.device_id}")
 
         if pending_ambient is not None and pending_ambient.remaining_sec > 0:
@@ -9495,8 +9431,8 @@ body[data-k-page="dashboard"] .content{overflow:hidden!important;padding:0!impor
   var kitchenPlayer=null,audioUnlocked=false,audioMuted=false,lastAudioId='',pendingAudio=null,audioPlaying=false,audioWireless=false,audioRouteAvailable=false,standaloneAlarmId='';
   var qaRecording=false,qaBusy=false,qaStream=null,qaCtx=null,qaSource=null,qaProcessor=null,qaChunks=[],qaSampleRate=0,qaStartedAt=0,qaAutoStop=null,qaSocket=null;
   var kitchenProtocol='__KITCHEN_PROTOCOL__',qaMaxMs=__KITCHEN_QA_MAX_MS__;
-  var deviceId='KitchenTerminal-iPadMini';
-  try{var saved=localStorage.getItem('kitchen.device_id');if(saved){deviceId=saved;}else{deviceId='KitchenTerminal-iPadMini-'+String(Date.now()).slice(-6);localStorage.setItem('kitchen.device_id',deviceId);}}catch(e){}
+  var canonicalDeviceId=__KITCHEN_DEVICE_ID_JSON__,deviceId=canonicalDeviceId;
+  try{var saved=localStorage.getItem('kitchen.device_id');if(saved&&/^KitchenTerminal-iPadMini-[0-9]+$/.test(saved)){saved=canonicalDeviceId;localStorage.setItem('kitchen.device_id',canonicalDeviceId);}if(saved){deviceId=saved;}else{localStorage.setItem('kitchen.device_id',deviceId);}}catch(e){}
   var $=function(id){return document.getElementById(id);};
   function setStatus(){var ok=httpOK||wsOK;$('dot').className='dot'+(ok?' online':'');$('statusText').textContent=wsOK?'实时连接':(httpOK?'已连接':'正在重连');}
   function clearView(){$('content').innerHTML='';$('nav').innerHTML='';$('nav').style.display='none';$('nav').style.gridTemplateColumns='1fr 1fr 1fr';}
@@ -9543,7 +9479,7 @@ body[data-k-page="dashboard"] .content{overflow:hidden!important;padding:0!impor
   function foodScanReadBlob(blob,ok,fail){var r=new FileReader();r.onerror=function(){if(fail)fail();};r.onload=function(){ok(r.result);};r.readAsArrayBuffer(blob);}
   function foodScanPrepare(file,ok,fail){var passthrough=function(){foodScanReadBlob(file,function(buf){ok(buf,file.type||'image/jpeg',false);},fail);};if(file.size<=1600*1024){passthrough();return;}var fr=new FileReader();fr.onerror=passthrough;fr.onload=function(){var img=new Image();img.onerror=passthrough;img.onload=function(){try{var textSource=(foodSource==='网上APP'||foodSource==='超市'),maxW=textSource?1800:2200,maxH=textSource?10000:2200,w=img.naturalWidth||img.width,h=img.naturalHeight||img.height,scale=Math.min(1,maxW/Math.max(w,1),maxH/Math.max(h,1)),cw=Math.max(1,Math.round(w*scale)),ch=Math.max(1,Math.round(h*scale)),canvas=document.createElement('canvas');canvas.width=cw;canvas.height=ch;var ctx=canvas.getContext('2d');if(!ctx){passthrough();return;}ctx.fillStyle='#fff';ctx.fillRect(0,0,cw,ch);ctx.drawImage(img,0,0,cw,ch);canvas.toBlob(function(blob){if(!blob){passthrough();return;}foodScanReadBlob(blob,function(buf){ok(buf,'image/jpeg',true);},passthrough);},'image/jpeg',textSource?0.92:0.88);}catch(e){passthrough();}};img.src=fr.result;};fr.readAsDataURL(file);}
   function foodScanSendChunks(sock,buf,rid,onDone,onFail){var total=buf.byteLength||0,offset=0,chunkSize=256*1024,maxBuffered=768*1024,lastPct=-1,stopped=false;function fail(msg){if(stopped)return;stopped=true;if(onFail)onFail(msg||'发送图片失败');}function pump(){if(stopped)return;if(!sock||sock.readyState!==WebSocket.OPEN){fail('识别连接中断，请重试');return;}try{while(offset<total&&sock.bufferedAmount<maxBuffered){var end=Math.min(offset+chunkSize,total);sock.send(buf.slice(offset,end));offset=end;}var pct=total?Math.min(100,Math.floor(offset*100/total)):100;if(pct!==lastPct){lastPct=pct;foodScanSetStatus('正在上传图片… '+pct+'%',true);}if(offset>=total){if(sock.bufferedAmount>64*1024){setTimeout(pump,18);return;}sock.send(JSON.stringify({type:'kitchen.food.scan.stop',request_id:rid}));stopped=true;foodScanSetStatus('图片上传完成，正在识别…',true);if(onDone)onDone();return;}setTimeout(pump,12);}catch(e){fail('发送图片失败，请重试');}}pump();}
-  function startFoodScan(file){if(!file||foodScanBusy)return;if(!/^image\//.test(file.type||'')){foodToast('请选择图片文件');return;}if(file.size>12*1024*1024){foodToast('图片太大，请选择 12MB 以内的图片');return;}foodScanBusy=true;foodScanItems=[];renderFoodScanResults();foodScanSetStatus('正在准备图片…',true);$('foodScanBtn').disabled=true;var scheme=(location.protocol==='https:')?'wss:':'ws:',rid='fs-'+String(Date.now())+'-'+Math.floor(Math.random()*10000);foodScanPrepare(file,function(buf,mime,compressed){try{foodScanSocket=new WebSocket(scheme+'//'+location.host+'/kitchen/ws');foodScanSocket.binaryType='arraybuffer';}catch(e){foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('无法建立识别连接',false);return;}var finished=false,uploading=true;foodScanSocket.onopen=function(){try{foodScanSocket.send(JSON.stringify({type:'kitchen.hello',protocol:kitchenProtocol,device_id:deviceId,capabilities:{touch:true,food_scan:true}}));foodScanSocket.send(JSON.stringify({type:'kitchen.food.scan.start',request_id:rid,source:foodSource,mime:mime,total_bytes:buf.byteLength,chunked:true,compressed:!!compressed}));foodScanSendChunks(foodScanSocket,buf,rid,function(){uploading=false;},function(msg){uploading=false;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus(msg||'发送图片失败，请重试',false);try{foodScanSocket.close();}catch(e){}});}catch(e){uploading=false;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('发送图片失败，请重试',false);}};foodScanSocket.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.type==='kitchen.food.scan.state'&&!uploading)foodScanSetStatus(m.message||'正在识别…',true);if(m.type==='kitchen.food.scan.result'){finished=true;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanItems=m.items||[];renderFoodScanResults();var emptyMsg=(m.note==='VISION_UNAVAILABLE')?'图片已上传，但当前视觉模型不可用；订单截图会优先尝试本机文字识别，请查看 Gateway 的 FOOD-OCR 日志':'没有识别到明确食材，可以换一张更清楚的图';foodScanSetStatus(foodScanItems.length?('识别到 '+foodScanItems.length+' 项，请确认后入库'):emptyMsg,false);try{foodScanSocket.close();}catch(e){}}if(m.type==='kitchen.food.scan.error'){finished=true;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('识别失败：'+(m.message||'请重试'),false);try{foodScanSocket.close();}catch(e){}}}catch(e){}};foodScanSocket.onerror=function(){if(!finished&&!uploading)foodScanSetStatus('识别连接出现问题，请重试',false);};foodScanSocket.onclose=function(){foodScanSocket=null;if(!finished){foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('识别连接中断，请重试',false);}};},function(){foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('图片读取失败，请重试',false);});}
+  function startFoodScan(file){if(!file||foodScanBusy)return;if(!/^image\//.test(file.type||'')){foodToast('请选择图片文件');return;}if(file.size>12*1024*1024){foodToast('图片太大，请选择 12MB 以内的图片');return;}foodScanBusy=true;foodScanItems=[];renderFoodScanResults();foodScanSetStatus('正在准备图片…',true);$('foodScanBtn').disabled=true;var scheme=(location.protocol==='https:')?'wss:':'ws:',rid='fs-'+String(Date.now())+'-'+Math.floor(Math.random()*10000);foodScanPrepare(file,function(buf,mime,compressed){try{foodScanSocket=new WebSocket(scheme+'//'+location.host+'/kitchen/ws');foodScanSocket.binaryType='arraybuffer';}catch(e){foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('无法建立识别连接',false);return;}var finished=false,uploading=true;foodScanSocket.onopen=function(){try{foodScanSocket.send(JSON.stringify({type:'kitchen.hello',protocol:kitchenProtocol,device_id:deviceId,capabilities:{touch:true,food_scan:true},connection_role:'food-scan'}));foodScanSocket.send(JSON.stringify({type:'kitchen.food.scan.start',request_id:rid,source:foodSource,mime:mime,total_bytes:buf.byteLength,chunked:true,compressed:!!compressed}));foodScanSendChunks(foodScanSocket,buf,rid,function(){uploading=false;},function(msg){uploading=false;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus(msg||'发送图片失败，请重试',false);try{foodScanSocket.close();}catch(e){}});}catch(e){uploading=false;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('发送图片失败，请重试',false);}};foodScanSocket.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.type==='kitchen.food.scan.state'&&!uploading)foodScanSetStatus(m.message||'正在识别…',true);if(m.type==='kitchen.food.scan.result'){finished=true;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanItems=m.items||[];renderFoodScanResults();var emptyMsg=(m.note==='VISION_UNAVAILABLE')?'图片已上传，但当前视觉模型不可用；订单截图会优先尝试本机文字识别，请查看 Gateway 的 FOOD-OCR 日志':'没有识别到明确食材，可以换一张更清楚的图';foodScanSetStatus(foodScanItems.length?('识别到 '+foodScanItems.length+' 项，请确认后入库'):emptyMsg,false);try{foodScanSocket.close();}catch(e){}}if(m.type==='kitchen.food.scan.error'){finished=true;foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('识别失败：'+(m.message||'请重试'),false);try{foodScanSocket.close();}catch(e){}}}catch(e){}};foodScanSocket.onerror=function(){if(!finished&&!uploading)foodScanSetStatus('识别连接出现问题，请重试',false);};foodScanSocket.onclose=function(){foodScanSocket=null;if(!finished){foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('识别连接中断，请重试',false);}};},function(){foodScanBusy=false;$('foodScanBtn').disabled=false;foodScanSetStatus('图片读取失败，请重试',false);});}
   function commitFoodScan(){if(!foodScanItems.length)return;var rows=foodScanItems.slice(),index=0,saved=0,failed=[];$('foodScanCommit').disabled=true;foodScanSetStatus('正在写入库存…',true);function next(){if(index>=rows.length){$('foodScanCommit').disabled=false;foodScanBusy=false;if(failed.length){foodScanSetStatus('已入库 '+saved+' 项，'+failed.length+' 项失败：'+failed.join('、'),false);}else{foodScanSetStatus('已完成入库 '+saved+' 项',false);foodToast('已入库 '+saved+' 项食材');foodScanItems=[];renderFoodScanResults();}loadFood();return;}var item=rows[index++],name=String(item.name||'').trim();if(!name){failed.push('空名称');next();return;}if(item.mode==='status'||item.unit==='状态'){foodAction('status',{name:name,status:item.status||'充足',category:item.category||'佐料/粮油'},function(err){if(err)failed.push(name);else saved++;next();});}else{foodAction('add',{name:name,amount:item.amount||1,unit:item.unit||'份',category:item.category||'其他',source:foodSource},function(err){if(err)failed.push(name);else saved++;next();});}}next();}
   function renderFood(){renderFoodHome();renderFoodInventory();renderFoodConsume();renderFoodLog();}
   function renderFoodHome(){var items=foodState.items||[],recommended=foodState.recommended||[],att=foodState.needs_attention||[],host,i;
@@ -9732,7 +9668,7 @@ body[data-k-page="dashboard"] .content{overflow:hidden!important;padding:0!impor
   function qaCleanupCapture(){if(qaAutoStop){clearTimeout(qaAutoStop);qaAutoStop=null;}try{if(qaProcessor){qaProcessor.disconnect();qaProcessor.onaudioprocess=null;}}catch(e){}try{if(qaSource)qaSource.disconnect();}catch(e){}qaStopTracks(qaStream);qaStream=null;qaProcessor=null;qaSource=null;if(qaCtx){try{qaCtx.close();}catch(e){}}qaCtx=null;}
   function qaStart(){if(qaBusy){$('qaStatus').textContent='上一条问题还在处理中，请稍候…';return;}if(qaRecording){qaStop();return;}unlockAudio();var gum=navigator.mediaDevices&&navigator.mediaDevices.getUserMedia;if(!gum){qaRender({status:'error',error:'当前页面无法使用麦克风，请确认使用 HTTPS 地址。',updated_at:Date.now()/1000});return;}$('qaBtn').disabled=false;$('qaBtn').className='qa-btn busy';$('qaBtn').textContent='请求麦克风…';$('qaStatus').textContent='正在请求麦克风权限…';navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false}).then(function(stream){qaStream=stream;var C=window.AudioContext||window.webkitAudioContext;if(!C)throw new Error('AudioContext unavailable');qaCtx=new C();try{qaCtx.resume();}catch(e){}qaSampleRate=qaCtx.sampleRate||48000;qaSource=qaCtx.createMediaStreamSource(stream);qaProcessor=qaCtx.createScriptProcessor(4096,1,1);qaChunks=[];qaProcessor.onaudioprocess=function(ev){if(!qaRecording)return;var input=ev.inputBuffer.getChannelData(0);qaChunks.push(new Float32Array(input));};qaSource.connect(qaProcessor);qaProcessor.connect(qaCtx.destination);qaRecording=true;qaStartedAt=Date.now();$('qaBtn').disabled=false;$('qaBtn').className='qa-btn recording';$('qaBtn').textContent='⏹ 结束提问';$('qaStatus').textContent='正在听…再次点击结束';$('qaTranscript').textContent='';$('qaAnswer').textContent='';qaAutoStop=setTimeout(function(){if(qaRecording)qaStop();},qaMaxMs);}).catch(function(err){qaCleanupCapture();qaRecording=false;$('qaBtn').disabled=false;$('qaBtn').className='qa-btn';$('qaBtn').textContent='🎙 问小K';qaRender({status:'error',error:'无法取得麦克风：'+String(err&&err.message?err.message:err),updated_at:Date.now()/1000});});}
   function qaStop(){if(!qaRecording)return;qaRecording=false;var duration=(Date.now()-qaStartedAt)/1000,parts=qaChunks.slice(),rate=qaSampleRate||48000;qaCleanupCapture();$('qaBtn').className='qa-btn busy';$('qaBtn').disabled=true;$('qaBtn').textContent='处理中…';if(duration<0.35||!parts.length){qaBusy=false;$('qaBtn').disabled=false;$('qaBtn').className='qa-btn';$('qaBtn').textContent='🎙 问小K';qaRender({status:'error',error:'录音太短，请再说一次。',updated_at:Date.now()/1000});return;}var joined=qaFloatConcat(parts),down=qaDownsample(joined,rate,16000),wav=qaWav(down,16000);qaSend(wav);}
-  function qaSend(wav){qaBusy=true;var scheme=(location.protocol==='https:')?'wss:':'ws:',rid='kq-'+String(Date.now())+'-'+Math.floor(Math.random()*10000);qaRender({status:'uploading',request_id:rid,updated_at:Date.now()/1000});try{qaSocket=new WebSocket(scheme+'//'+location.host+'/kitchen/ws');qaSocket.binaryType='arraybuffer';}catch(e){qaBusy=false;qaRender({status:'error',error:'无法建立语音上传连接',updated_at:Date.now()/1000});return;}var finished=false;qaSocket.onopen=function(){try{qaSocket.send(JSON.stringify({type:'kitchen.hello',protocol:kitchenProtocol,device_id:deviceId,capabilities:{touch:true,display:true,http_poll:true,timers:true,local_audio:true,media_audio:true,airplay:true,mic_probe:true,qa_ptt:true}}));qaSocket.send(JSON.stringify({type:'kitchen.qa.start',request_id:rid,format:'audio/wav',sample_rate:16000}));qaSocket.send(wav);qaSocket.send(JSON.stringify({type:'kitchen.qa.stop',request_id:rid}));}catch(e){qaRender({status:'error',error:'发送录音失败',updated_at:Date.now()/1000});}};qaSocket.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.qa)qaRender(m.qa);if(m.type==='kitchen.qa.transcript'&&m.text)$('qaTranscript').textContent='你：'+m.text;if(m.type==='kitchen.qa.answer'&&m.text)$('qaAnswer').textContent='小K：'+m.text;if(m.type==='kitchen.qa.result'){finished=true;qaBusy=false;if(m.qa)qaRender(m.qa);if(m.audio)syncAudio(m.audio);try{qaSocket.close();}catch(e){}}if(m.type==='kitchen.qa.error'){finished=true;qaBusy=false;qaRender(m.qa||{status:'error',error:m.message||'语音问答失败',updated_at:Date.now()/1000});try{qaSocket.close();}catch(e){}}}catch(e){}};qaSocket.onerror=function(){};qaSocket.onclose=function(){qaSocket=null;if(!finished){/* HTTP polling is authoritative and can recover the final result. */}};}
+  function qaSend(wav){qaBusy=true;var scheme=(location.protocol==='https:')?'wss:':'ws:',rid='kq-'+String(Date.now())+'-'+Math.floor(Math.random()*10000);qaRender({status:'uploading',request_id:rid,updated_at:Date.now()/1000});try{qaSocket=new WebSocket(scheme+'//'+location.host+'/kitchen/ws');qaSocket.binaryType='arraybuffer';}catch(e){qaBusy=false;qaRender({status:'error',error:'无法建立语音上传连接',updated_at:Date.now()/1000});return;}var finished=false;qaSocket.onopen=function(){try{qaSocket.send(JSON.stringify({type:'kitchen.hello',protocol:kitchenProtocol,device_id:deviceId,capabilities:{touch:true,display:true,http_poll:true,timers:true,local_audio:true,media_audio:true,airplay:true,mic_probe:true,qa_ptt:true},connection_role:'qa-upload'}));qaSocket.send(JSON.stringify({type:'kitchen.qa.start',request_id:rid,format:'audio/wav',sample_rate:16000}));qaSocket.send(wav);qaSocket.send(JSON.stringify({type:'kitchen.qa.stop',request_id:rid}));}catch(e){qaRender({status:'error',error:'发送录音失败',updated_at:Date.now()/1000});}};qaSocket.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.qa)qaRender(m.qa);if(m.type==='kitchen.qa.transcript'&&m.text)$('qaTranscript').textContent='你：'+m.text;if(m.type==='kitchen.qa.answer'&&m.text)$('qaAnswer').textContent='小K：'+m.text;if(m.type==='kitchen.qa.result'){finished=true;qaBusy=false;if(m.qa)qaRender(m.qa);if(m.audio)syncAudio(m.audio);try{qaSocket.close();}catch(e){}}if(m.type==='kitchen.qa.error'){finished=true;qaBusy=false;qaRender(m.qa||{status:'error',error:m.message||'语音问答失败',updated_at:Date.now()/1000});try{qaSocket.close();}catch(e){}}}catch(e){}};qaSocket.onerror=function(){};qaSocket.onclose=function(){qaSocket=null;if(!finished){/* HTTP polling is authoritative and can recover the final result. */}};}
   function qaTap(ev){if(ev){try{ev.preventDefault();}catch(e){}}var qd=$('qaDock');if(qd)qd.className='qa-dock qa-active';qaStart();}if(window.PointerEvent){$('qaBtn').addEventListener('pointerup',qaTap,false);}else{$('qaBtn').addEventListener('click',qaTap,false);}$('qaHeaderBtn').onclick=qaTap;$('qaClear').onclick=function(){$('qaTranscript').textContent='';$('qaAnswer').textContent='';action('qa_dismiss',{},function(){qaRender({status:'idle',updated_at:Date.now()/1000});});};
   function playKitchenAudio(a){if(!a||!a.event_id)return;if(a.event_id===lastAudioId)return;pendingAudio=a;if(standaloneAlarmId||!audioUnlocked||audioPlaying)return;if(Number(a.expires_at||0)>0&&Number(a.expires_at)<Date.now()/1000){lastAudioId=a.event_id;pendingAudio=null;return;}var p=initKitchenPlayer();if(!p)return;audioPlaying=true;p.onended=function(){audioPlaying=false;lastAudioId=a.event_id;pendingAudio=null;ackAudio(a.event_id);audioButtonState();};p.onerror=function(){audioPlaying=false;console.log('kitchen media playback failed code='+(p.error?p.error.code:'unknown'));audioButtonState();};try{p.src=a.url+'&_='+Date.now();p.load();var started=p.play();if(started&&started.catch){started.catch(function(e){audioPlaying=false;console.log('kitchen media play rejected',e);audioButtonState();});}}catch(e){audioPlaying=false;console.log('kitchen media playback failed',e);audioButtonState();}}
   function timerCenterOpen(){return $('timerCenterModal')&&$('timerCenterModal').classList.contains('show');}
@@ -9822,7 +9758,7 @@ body[data-k-page="dashboard"] .content{overflow:hidden!important;padding:0!impor
     showError('未知页面类型：'+v.type);
   }
   function poll(){xhrGet('/kitchen/view',function(err,text){if(err)return;try{var m=JSON.parse(text);if(m&&m.timers)syncTimers(m.timers);if(m&&m.audio)syncAudio(m.audio);if(m&&m.qa)qaRender(m.qa);if(m&&m.view)render(m.view,false);}catch(e){showError('Gateway 状态解析失败');}});}
-  function connectWS(){var scheme=(location.protocol==='https:')?'wss:':'ws:';try{ws=new WebSocket(scheme+'//'+location.host+'/kitchen/ws');}catch(e){wsOK=false;setStatus();return;}ws.onopen=function(){retry=1000;wsOK=true;setStatus();try{ws.send(JSON.stringify({type:'kitchen.hello',protocol:kitchenProtocol,device_id:deviceId,capabilities:{touch:true,display:true,http_poll:true,timers:true,local_audio:true,media_audio:true,airplay:true,mic_probe:true,qa_ptt:true}}));}catch(e){}};ws.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.type==='kitchen.ready'){wsOK=true;setStatus();return;}if(m.type==='kitchen.sync'&&m.view){render(m.view,false);return;}if(m.type&&m.type.indexOf('kitchen.show_')===0){render(m,false);return;}}catch(e){}};ws.onclose=function(){wsOK=false;setStatus();setTimeout(connectWS,retry);retry=Math.min(Math.floor(retry*1.6),10000);};ws.onerror=function(){try{ws.close();}catch(e){}};}
+  function connectWS(){var scheme=(location.protocol==='https:')?'wss:':'ws:';try{ws=new WebSocket(scheme+'//'+location.host+'/kitchen/ws');}catch(e){wsOK=false;setStatus();return;}ws.onopen=function(){retry=1000;wsOK=true;setStatus();try{ws.send(JSON.stringify({type:'kitchen.hello',protocol:kitchenProtocol,device_id:deviceId,capabilities:{touch:true,display:true,http_poll:true,timers:true,local_audio:true,media_audio:true,airplay:true,mic_probe:true,qa_ptt:true},connection_role:'ui'}));}catch(e){}};ws.onmessage=function(ev){try{var m=JSON.parse(ev.data);if(m.type==='kitchen.ready'){wsOK=true;setStatus();return;}if(m.type==='kitchen.sync'&&m.view){render(m.view,false);return;}if(m.type&&m.type.indexOf('kitchen.show_')===0){render(m,false);return;}}catch(e){}};ws.onclose=function(){wsOK=false;setStatus();setTimeout(connectWS,retry);retry=Math.min(Math.floor(retry*1.6),10000);};ws.onerror=function(){try{ws.close();}catch(e){}};}
   window.onerror=function(msg){showError('页面脚本错误：'+String(msg));return false;};
   poll();setInterval(poll,1000);setInterval(tickTimers,250);connectWS();
 })();
@@ -9833,6 +9769,7 @@ body[data-k-page="dashboard"] .content{overflow:hidden!important;padding:0!impor
     html = (
         html.replace("__KITCHEN_UI_VERSION__", KITCHEN_UI_VERSION)
         .replace("__KITCHEN_PROTOCOL__", KITCHEN_PROTOCOL)
+        .replace("__KITCHEN_DEVICE_ID_JSON__", json.dumps(KITCHEN_DEVICE_ID, ensure_ascii=False))
         .replace("__KITCHEN_QA_MAX_MS__", str(KITCHEN_QA_MAX_SEC * 1000))
     )
     return html.encode("utf-8")
@@ -10172,6 +10109,8 @@ async def gateway_http_request(connection: Any, request: Any) -> Response | None
             "ok": True,
             "protocol": KITCHEN_PROTOCOL,
             "clients": len(KITCHEN_SESSIONS),
+            "connections": len(KITCHEN_CONNECTIONS),
+            "aux_connections": max(0, len(KITCHEN_CONNECTIONS) - len(KITCHEN_SESSIONS)),
             "current_view": str(KITCHEN_CURRENT_VIEW.get("type") or ""),
             "menu_dir": str(KITCHEN_MENU_DIR),
             "private_recipe_dir": str(KITCHEN_PRIVATE_RECIPE_DIR),
@@ -10780,12 +10719,18 @@ JSON格式必须严格为：
     }}
   ]
 }}"""
-    headers = {"Content-Type": "application/json"}
+    tool_session_key = _new_kitchen_tool_session_key()
+    headers = {
+        "Content-Type": "application/json",
+        "x-openclaw-session-key": tool_session_key,
+    }
     if OPENCLAW_TOKEN:
         headers["Authorization"] = f"Bearer {OPENCLAW_TOKEN}"
+    # Deliberately omit `user`: this is a one-shot background helper, not the
+    # persistent KitchenTerminal conversation. The exact session is deleted in
+    # finally so OpenClaw does not accumulate extra long-lived “小K” sessions.
     payload = {
         "model": OPENCLAW_MODEL,
-        "user": OPENCLAW_KITCHEN_TOOL_USER,
         "stream": False,
         "messages": [{"role": "user", "content": prompt}],
     }
@@ -10810,6 +10755,8 @@ JSON格式必须严格为：
         raise
     except Exception as exc:
         raise KitchenMenuError(f"库存推荐暂时不可用：{exc}") from exc
+    finally:
+        await _cleanup_openclaw_kitchen_tool_session(tool_session_key)
 
     entries: list[dict[str, Any]] = []
     for raw in raw_recipes[:6]:
@@ -12217,24 +12164,31 @@ async def _security_verify_ws_session(session: Any, msg: dict[str, Any]) -> bool
 async def _finish_kitchen_hello(session: KitchenSession) -> None:
     if session.security.ready_sent:
         return
+    # Register/replace the primary UI only after the security gate allows the
+    # application session. An unauthenticated reconnect must never evict a
+    # healthy authenticated KitchenTerminal.
+    if session.connection_role == "ui":
+        await _register_kitchen_primary_session(session)
     await send_json(session.ws, {
         "type": "kitchen.ready",
         "protocol": KITCHEN_PROTOCOL,
         "device_id": session.device_id,
+        "connection_role": session.connection_role,
         "security": {
             "mode": DEVICE_AUTH.mode,
             "authenticated": session.security.authenticated,
         },
     })
-    await send_json(session.ws, {
-        "type": "kitchen.sync",
-        "protocol": KITCHEN_PROTOCOL,
-        "view": KITCHEN_CURRENT_VIEW,
-    })
+    if session.connection_role == "ui":
+        await send_json(session.ws, {
+            "type": "kitchen.sync",
+            "protocol": KITCHEN_PROTOCOL,
+            "view": KITCHEN_CURRENT_VIEW,
+        })
     session.security.ready_sent = True
     print(
-        f"[KITCHEN] hello id={session.device_id} "
-        f"auth={session.security.state}"
+        f"[KITCHEN] hello id={session.device_id} role={session.connection_role} "
+        f"primary={session in KITCHEN_SESSIONS} auth={session.security.state}"
     )
 
 
@@ -12276,10 +12230,44 @@ async def _finish_device_hello(session: ClientSession) -> None:
         _vlog(f"[INFO] feed unsupported; skip id={session.device_id}")
 
 
+async def _register_kitchen_primary_session(session: KitchenSession) -> None:
+    """Keep exactly one primary UI connection per KitchenTerminal device id."""
+    if session.connection_role != "ui":
+        return
+    duplicates = [
+        existing
+        for existing in list(KITCHEN_SESSIONS)
+        if existing is not session and existing.device_id == session.device_id
+    ]
+    # Remove superseded entries immediately so broadcasts/health never observe
+    # two primary 小K sessions while the old WebSocket close handshake drains.
+    for old in duplicates:
+        if old in KITCHEN_SESSIONS:
+            KITCHEN_SESSIONS.remove(old)
+    if session not in KITCHEN_SESSIONS:
+        KITCHEN_SESSIONS.append(session)
+    for old in duplicates:
+        print(
+            f"[KITCHEN-CONN] replacing duplicate primary device={session.device_id} "
+            f"old_age={max(0, int(time.time()-old.connected_at))}s"
+        )
+        try:
+            await old.ws.close(code=4001, reason="newer KitchenTerminal UI connection replaced this socket")
+        except Exception:
+            pass
+
+
+def _demote_kitchen_aux_session(session: KitchenSession, role: str) -> None:
+    """Classify a transient upload socket and remove accidental primary status."""
+    session.connection_role = role
+    if session in KITCHEN_SESSIONS:
+        KITCHEN_SESSIONS.remove(session)
+
+
 async def handle_kitchen_connection(ws: Any) -> None:
     session = KitchenSession(ws=ws)
-    KITCHEN_SESSIONS.append(session)
-    print("[KITCHEN] terminal connected")
+    KITCHEN_CONNECTIONS.append(session)
+    print("[KITCHEN-CONN] socket connected role=pending")
     try:
         async for raw in ws:
             if isinstance(raw, bytes):
@@ -12357,13 +12345,28 @@ async def handle_kitchen_connection(ws: Any) -> None:
                     await ws.close(code=1008, reason="authenticated identity cannot change")
                     break
                 session.device_id = new_device_id
+                raw_role = str(msg.get("connection_role") or "").strip().lower()
+                session.connection_role_explicit = bool(raw_role)
+                if raw_role in {"qa", "qa-upload", "qa_upload"}:
+                    session.connection_role = "qa-upload"
+                elif raw_role in {"food", "food-scan", "food_scan"}:
+                    session.connection_role = "food-scan"
+                else:
+                    # Backward-compatible default for an older cached page. If
+                    # it later sends qa.start / food.scan.start we demote it.
+                    session.connection_role = "ui"
                 session.hello_received = True
+                print(
+                    f"[KITCHEN-CONN] hello id={session.device_id} "
+                    f"role={session.connection_role} primary={session in KITCHEN_SESSIONS}"
+                )
                 if not session.security.authenticated:
                     if not await _security_begin_ws_session(session, role="kitchen"):
                         break
                 if DEVICE_AUTH.should_allow_application(session.security):
                     await _finish_kitchen_hello(session)
             elif kind == "kitchen.food.scan.start":
+                _demote_kitchen_aux_session(session, "food-scan")
                 if session.food_scan_processing:
                     await _food_scan_notify(session, {"type": "kitchen.food.scan.error", "ok": False, "message": "上一张图片还在识别中"})
                     continue
@@ -12386,6 +12389,7 @@ async def handle_kitchen_connection(ws: Any) -> None:
                 session.food_scan_receiving = False
                 session.food_scan_image.clear()
             elif kind == "kitchen.qa.start":
+                _demote_kitchen_aux_session(session, "qa-upload")
                 if session.qa_processing:
                     await _kitchen_qa_notify(session, {"type": "kitchen.qa.error", "message": "上一条问题还在处理中", "qa": _kitchen_qa_public()})
                     continue
@@ -12457,8 +12461,14 @@ async def handle_kitchen_connection(ws: Any) -> None:
             print(f"[FOOD-SCAN-WARN] abandoned upload reset id={abandoned_id or 'unknown'}")
         if session in KITCHEN_SESSIONS:
             KITCHEN_SESSIONS.remove(session)
+        if session in KITCHEN_CONNECTIONS:
+            KITCHEN_CONNECTIONS.remove(session)
         DEVICE_AUTH.mark_disconnected(session.security)
-        print(f"[KITCHEN] terminal disconnected id={session.device_id}")
+        print(
+            f"[KITCHEN-CONN] socket disconnected id={session.device_id} "
+            f"role={session.connection_role} primaries={len(KITCHEN_SESSIONS)} "
+            f"connections={len(KITCHEN_CONNECTIONS)}"
+        )
 
 
 def _is_loopback_peer(ws: Any) -> bool:
@@ -12586,6 +12596,8 @@ async def handle_kitchen_control(ws: Any) -> None:
                     "type": "kitchen.control.status",
                     "protocol": KITCHEN_PROTOCOL,
                     "clients": len(KITCHEN_SESSIONS),
+                    "connections": len(KITCHEN_CONNECTIONS),
+                    "aux_connections": max(0, len(KITCHEN_CONNECTIONS) - len(KITCHEN_SESSIONS)),
                     "menu_dir": str(KITCHEN_MENU_DIR),
                     "state": KITCHEN_CURRENT_STATE,
                     "view": KITCHEN_CURRENT_VIEW,
@@ -12990,16 +13002,15 @@ async def preflight(*, require_openclaw: bool = True) -> int:
                 print(f"[FAIL] security: {problem}")
             return 6
     if (
-        VOLCENGINE_TTS_RESOURCE_ID != STANDARD_TTS_RESOURCE_ID
-        or VOLCENGINE_TTS_VOICE != STANDARD_TTS_VOICE
+        ASR_PROVIDER != "voice_edge"
+        or TTS_PROVIDER != "voice_edge"
+        or ASR_FALLBACK != "none"
+        or TTS_FALLBACK != "none"
     ):
         print(
-            "[FAIL] standard TTS guard rejected active pairing: "
-            f"resource={VOLCENGINE_TTS_RESOURCE_ID} voice={VOLCENGINE_TTS_VOICE}"
-        )
-        print(
-            "[FAIL] expected resource=seed-tts-2.0 "
-            "voice=zh_female_vv_uranus_bigtts"
+            "[FAIL] local-native speech guard requires "
+            "ASR_PROVIDER=voice_edge, TTS_PROVIDER=voice_edge, "
+            "ASR_FALLBACK=none, TTS_FALLBACK=none"
         )
         return 4
     core_device_ids = {HOMEAI_PRIMARY_DEVICE_ID, HOMEAI_MINI_DEVICE_ID, KITCHEN_DEVICE_ID}
@@ -13030,20 +13041,20 @@ async def preflight(*, require_openclaw: bool = True) -> int:
     print(f"[CFG] mode={MODE}")
     print(f"[CFG] ASR={ASR_PROVIDER} fallback={ASR_FALLBACK}")
     print(f"[CFG] TTS={TTS_PROVIDER} fallback={TTS_FALLBACK}")
-    print(f"[CFG] Volc ASR endpoint={VOLCENGINE_ASR_ENDPOINT}")
-    print(f"[CFG] Volc ASR resource={VOLCENGINE_ASR_RESOURCE_ID}")
-    print(
-        f"[CFG] Volc ASR chunk={VOLCENGINE_ASR_CHUNK_MS}ms "
-        f"send_interval={VOLCENGINE_ASR_SEND_INTERVAL_MS}ms "
-        f"second_pass={VOLCENGINE_ASR_ENABLE_NONSTREAM}"
-    )
-    print(f"[CFG] Volc TTS endpoint={VOLCENGINE_TTS_ENDPOINT}")
-    print(f"[CFG] Volc TTS resource={VOLCENGINE_TTS_RESOURCE_ID}")
-    print(
-        f"[CFG] Volc TTS voice={VOLCENGINE_TTS_VOICE} "
-        f"rate={VOLCENGINE_TTS_SAMPLE_RATE}"
-    )
+    if "voice_edge" in {ASR_PROVIDER, ASR_FALLBACK, TTS_PROVIDER, TTS_FALLBACK}:
+        print(
+            f"[CFG] Voice Edge url={VOICE_EDGE_SETTINGS.base_url} "
+            f"ASR=SenseVoiceSmall TTS=Qwen3-TTS/{VOICE_EDGE_SETTINGS.voice} "
+            f"native_rate={VOICE_EDGE_SETTINGS.output_rate} "
+            f"first_chunk={VOICE_EDGE_SETTINGS.first_chunk_chars} "
+            f"stream_chunk={VOICE_EDGE_SETTINGS.stream_chunk_chars} "
+            f"strict_stream={VOICE_EDGE_SETTINGS.strict_stream} "
+            "token=file (content hidden)"
+        )
     print(f"[CFG] OpenClaw={OPENCLAW_BASE_URL} model={OPENCLAW_MODEL}")
+    print(f"[CFG] OpenClaw voice incremental={OPENCLAW_VOICE_INCREMENTAL} (companion-only)")
+    print(f"[CFG] OpenClaw voice smooth_playback={OPENCLAW_VOICE_SMOOTH_PLAYBACK} (R2 gapless reply-level)")
+    print(f"[CFG] OpenClaw voice dynamic_playback={OPENCLAW_VOICE_DYNAMIC_PLAYBACK} (R3 network-speaker only)")
     print(
         f"[CFG] OpenClaw http trust_env={_openclaw_http_trust_env()} "
         f"timeouts=chat:{OPENCLAW_CHAT_TIMEOUT_SEC:.0f}s/"
@@ -13055,6 +13066,12 @@ async def preflight(*, require_openclaw: bool = True) -> int:
         f"ssh={OPENCLAW_SSH_USER}@{OPENCLAW_SSH_HOST} "
         f"local=127.0.0.1:{OPENCLAW_LOCAL_PORT} remote=127.0.0.1:{OPENCLAW_REMOTE_PORT}"
     )
+    if "voice_edge" in {ASR_PROVIDER, ASR_FALLBACK, TTS_PROVIDER, TTS_FALLBACK}:
+        print(
+            f"[CFG] Voice Edge SSH tunnel enabled={_voice_edge_transport_enabled()} "
+            f"local=127.0.0.1:{VOICE_EDGE_LOCAL_PORT} "
+            f"remote={VOICE_EDGE_REMOTE_HOST}:{VOICE_EDGE_REMOTE_PORT}"
+        )
     print(f"[CFG] primary session user={OPENCLAW_USER}")
     print(
         f"[CFG] followup timeout={FOLLOWUP_TIMEOUT_SEC:.1f}s "
@@ -13081,7 +13098,7 @@ async def preflight(*, require_openclaw: bool = True) -> int:
         f"ws={_openclaw_gateway_ws_url()} method=sessions.delete "
         f"scope=operator.admin ssh=disabled"
     )
-    print("[CFG] info_startup_refresh=disabled(cache-only); wall_clock_schedule=09,11,13,15,17,19,21,23,01")
+    print("[CFG] info_startup_refresh=disabled(cache-only); wall_clock_schedule=09,12,16,22")
     print(f"[CFG] info_skill_cache={INFO_SKILL_CACHE_FILE}")
     print(
         f"[CFG] info_refresh_snapshots={INFO_SKILL_STARTUP_SNAPSHOT_DIR} "
@@ -13093,7 +13110,7 @@ async def preflight(*, require_openclaw: bool = True) -> int:
     )
     print(
         f"[CFG] info_schedule_tz={INFO_SCHEDULE_TIMEZONE} "
-        "hours=09,11,13,15,17,19,21,23,01"
+        "hours=09,12,16,22"
     )
     print(
         f"[CFG] gold_status=24K spot CNY/g "
@@ -13128,39 +13145,46 @@ async def preflight(*, require_openclaw: bool = True) -> int:
         print("[FAIL] embedded SSH requires OPENCLAW_SSH_USER and OPENCLAW_SSH_HOST in persistent config.")
         return 2
 
+    if _voice_edge_transport_enabled():
+        parts = urlsplit(VOICE_EDGE_SETTINGS.base_url)
+        if parts.hostname not in {"127.0.0.1", "localhost", "::1"} or parts.port != VOICE_EDGE_LOCAL_PORT:
+            print(
+                "[FAIL] Voice Edge SSH tunnel mode requires "
+                f"VOICE_EDGE_URL=http://127.0.0.1:{VOICE_EDGE_LOCAL_PORT}"
+            )
+            return 2
+        if VOICE_EDGE_REMOTE_PORT != 8765:
+            print("[FAIL] Voice Edge remote tunnel port must remain 8765.")
+            return 2
+
     for kind, primary, fallback in (
         ("ASR", ASR_PROVIDER, ASR_FALLBACK),
         ("TTS", TTS_PROVIDER, TTS_FALLBACK),
     ):
         for provider in {primary, fallback} - {"none"}:
-            if not _provider_enabled(provider):
+            if not _provider_enabled(provider, kind=kind):
                 print(f"[FAIL] Unknown {kind} provider={provider}")
                 return 2
-            if provider == "volcengine" and not _volcengine_has_credentials():
-                print(
-                    f"[FAIL] {kind} needs Volcengine credentials. "
-                    "Set VOLCENGINE_API_KEY from the new Doubao Speech console."
-                )
-                return 2
-            if provider == "openai" and not OPENAI_API_KEY:
-                print(f"[FAIL] {kind} provider=openai but OPENAI_API_KEY is empty.")
-                return 2
+            if provider == "voice_edge":
+                try:
+                    VOICE_EDGE_SETTINGS.validate()
+                except (VoiceEdgeError, ValueError, OSError) as exc:
+                    print(f"[FAIL] Voice Edge configuration: {exc}")
+                    return 2
 
-    if (
-        ASR_PROVIDER == "volcengine"
-        or TTS_PROVIDER == "volcengine"
-        or ASR_FALLBACK == "volcengine"
-        or TTS_FALLBACK == "volcengine"
-    ):
-        print("[OK] Volcengine Speech API Key present (X-Api-Key; value not printed).")
-
-    if (
-        ASR_PROVIDER == "openai"
-        or TTS_PROVIDER == "openai"
-        or ASR_FALLBACK == "openai"
-        or TTS_FALLBACK == "openai"
-    ):
-        print("[OK] OpenAI fallback credentials present (value not printed).")
+    if "voice_edge" in {ASR_PROVIDER, ASR_FALLBACK, TTS_PROVIDER, TTS_FALLBACK}:
+        try:
+            health = await voice_edge_health(VOICE_EDGE_SETTINGS)
+            if not health.get("ok"):
+                raise VoiceEdgeError("health.ok is not true")
+            print(f"[OK] Voice Edge healthy; voice={VOICE_EDGE_SETTINGS.voice} "
+                  f"backend={health.get('backend', 'unknown')}")
+        except (VoiceEdgeError, httpx.HTTPError, ValueError, OSError) as exc:
+            print(
+                f"[FAIL] Local Voice Edge unavailable and cloud fallback is disabled: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return 2
 
     headers: dict[str, str] = {}
     if OPENCLAW_TOKEN:
@@ -13189,7 +13213,7 @@ async def preflight(*, require_openclaw: bool = True) -> int:
     if OPENCLAW_MODEL not in model_ids:
         print(f"[WARN] configured OpenClaw model not listed: {OPENCLAW_MODEL}")
 
-    print("[READY] Streaming ASR 2.0 + Doubao TTS configuration is ready.")
+    print(f"[READY] {ASR_PROVIDER} ASR + {TTS_PROVIDER} TTS configuration is ready.")
     return 0
 
 
@@ -13197,13 +13221,17 @@ async def main() -> None:
     global REMINDER_LOCK
     global OPENCLAW_TRANSPORT_MANAGER
 
+    _acquire_gateway_process_lock()
+
     if (
-        VOLCENGINE_TTS_RESOURCE_ID != STANDARD_TTS_RESOURCE_ID
-        or VOLCENGINE_TTS_VOICE != STANDARD_TTS_VOICE
+        ASR_PROVIDER != "voice_edge"
+        or TTS_PROVIDER != "voice_edge"
+        or ASR_FALLBACK != "none"
+        or TTS_FALLBACK != "none"
     ):
         raise RuntimeError(
-            "standard TTS guard rejected active pairing: "
-            f"resource={VOLCENGINE_TTS_RESOURCE_ID} voice={VOLCENGINE_TTS_VOICE}"
+            "local-native speech guard rejected provider configuration; "
+            "both ASR/TTS must be voice_edge with no cloud fallback"
         )
 
     REMINDER_LOCK = asyncio.Lock()
@@ -13233,6 +13261,17 @@ async def main() -> None:
             "starting HomeAIAgent in degraded mode"
         )
 
+    if transport_ready and _voice_edge_transport_enabled():
+        voice_ready = await _wait_for_voice_edge_transport(5.0)
+        if voice_ready:
+            print("[VOICE-EDGE-SSH] ready before startup preflight")
+        else:
+            detail = OPENCLAW_TRANSPORT_MANAGER.voice_edge_last_error or "still connecting"
+            print(
+                f"[VOICE-EDGE-SSH-WARN] auxiliary tunnel not ready ({detail}); "
+                "local speech is unavailable until the tunnel recovers"
+            )
+
     preflight_status = await preflight(require_openclaw=False)
     if preflight_status != 0:
         transport_task.cancel()
@@ -13252,9 +13291,8 @@ async def main() -> None:
     DEVICE_AUTH.mark_gateway_start()
 
     if MODE == "full":
-        print(f"[MODE] full: {ASR_PROVIDER} ASR2 streaming -> OpenClaw -> {TTS_PROVIDER} TTS")
-        if TTS_PROVIDER == "volcengine":
-            print("[TTS] Volcengine V3 unidirectional WebSocket")
+        print("[MODE] full: Voice Edge SenseVoice -> OpenClaw -> Qwen3-TTS Vivian 24k")
+        print("[SPEECH] strict-local: cloud speech fallback disabled")
     else:
         print("[MODE] loopback: Mic -> Gateway -> StickS3 speaker")
     print(f"[WS] listening on ws://{HOST}:{PORT}{WS_PATH}")
@@ -13309,6 +13347,14 @@ async def check_main() -> int:
             detail = OPENCLAW_TRANSPORT_MANAGER.last_error or "still connecting"
             print(f"[FAIL] OpenClaw transport not ready: {detail}")
             return 3
+        if _voice_edge_transport_enabled():
+            voice_ready = await _wait_for_voice_edge_transport(5.0)
+            if not voice_ready:
+                detail = OPENCLAW_TRANSPORT_MANAGER.voice_edge_last_error or "still connecting"
+                print(
+                    f"[WARN] Voice Edge auxiliary tunnel not ready: {detail}; "
+                    f"fallback={TTS_FALLBACK}"
+                )
         return await preflight(require_openclaw=True)
     finally:
         transport_task.cancel()

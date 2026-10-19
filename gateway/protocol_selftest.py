@@ -1,63 +1,47 @@
 #!/usr/bin/env python3
-import gzip
-import importlib.util
-import json
-import struct
-import sys
-from pathlib import Path
+"""Offline regression for the local Voice Edge speech contract.
 
-p = Path(__file__).with_name("companion_gateway.py")
-name = "homeai_gateway_protocol_test"
-spec = importlib.util.spec_from_file_location(name, p)
-m = importlib.util.module_from_spec(spec)
-sys.modules[name] = m
-assert spec.loader
-spec.loader.exec_module(m)
+No network request is made here. Real authenticated ASR/TTS is exercised by
+configure_voice_edge.py and the Gateway --check preflight.
+"""
+import io
+import wave
 
-# ---------- ASR full request ----------
-req = {"audio":{"format":"pcm","rate":16000},"request":{"model_name":"bigmodel"}}
-pkt = m._volc_asr_full_request_packet(req)
-assert pkt[:4] == bytes((0x11,0x10,0x11,0x00))
-size = struct.unpack_from(">I", pkt, 4)[0]
-payload = gzip.decompress(pkt[8:8+size])
-assert json.loads(payload.decode("utf-8"))["audio"]["rate"] == 16000
-
-# ---------- ASR normal audio ----------
-audio = b"\x01\x00" * 320
-pkt = m._volc_asr_audio_packet(audio, last=False)
-assert pkt[:4] == bytes((0x11,0x20,0x01,0x00))
-size = struct.unpack_from(">I", pkt, 4)[0]
-assert gzip.decompress(pkt[8:8+size]) == audio
-
-# ---------- ASR last audio ----------
-pkt = m._volc_asr_audio_packet(audio, last=True)
-assert pkt[:4] == bytes((0x11,0x22,0x01,0x00))
-
-# Synthetic full-server final frame, gzip JSON, sequence -3.
-body = {
-    "result": {
-        "text": "你好，你是谁？",
-        "utterances": [{"text":"你好，你是谁？","definite":True}]
-    }
-}
-raw = gzip.compress(json.dumps(body, ensure_ascii=False).encode("utf-8"))
-server = (
-    bytes((0x11,0x93,0x11,0x00))
-    + struct.pack(">i", -3)
-    + struct.pack(">I", len(raw))
-    + raw
+from voice_edge_tts import (
+    VoiceEdgeError,
+    decode_voice_wav,
+    pcm16_to_wav,
+    split_text,
+    split_text_low_latency,
 )
-parsed = m._volc_asr_parse_frame(server)
-assert parsed["is_last"] is True
-assert parsed["sequence"] == -3
-text, definite = m._volc_asr_extract_text(parsed["payload"])
-assert text == "你好，你是谁？"
-assert definite is True
 
-# ---------- TTS framing regression ----------
-pkt = m._volc_tts_send_text_packet({"user":{"uid":"t"},"req_params":{"text":"你好"}})
-assert pkt[:4] == bytes((0x11,0x10,0x10,0x00))
-n = struct.unpack_from(">I", pkt, 4)[0]
-assert n == len(pkt) - 8
+# Native quality is fixed at PCM16 mono 24 kHz.
+pcm = (b"\x01\x00\xff\xff" * 1200)
+wav = pcm16_to_wav(pcm, 24000)
+roundtrip, rate = decode_voice_wav(wav)
+assert rate == 24000
+assert roundtrip == pcm
 
-print("HomeAIAgent ASR2 + TTS V3 protocol self-test: PASS")
+with wave.open(io.BytesIO(wav), "rb") as wf:
+    assert wf.getnchannels() == 1
+    assert wf.getsampwidth() == 2
+    assert wf.getframerate() == 24000
+
+# First response phrase is deliberately shorter than following phrases.
+text = "你好，这是第一句。接下来我们测试本地语音引擎的低延迟分段和连续播放能力，而且不能丢字。"
+pieces = split_text_low_latency(text, 18, 28)
+assert "".join(pieces) == text
+assert len(pieces[0]) <= 18
+assert all(pieces)
+
+full = split_text(text * 4, 80)
+assert "".join(full) == text * 4
+
+try:
+    decode_voice_wav(pcm)
+except VoiceEdgeError:
+    pass
+else:
+    raise AssertionError("raw PCM must not be accepted as WAV")
+
+print("HomeAIAgent local Voice Edge speech contract self-test: PASS")

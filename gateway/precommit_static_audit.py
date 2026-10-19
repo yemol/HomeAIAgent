@@ -82,8 +82,8 @@ if main.exists():
             if refs <= 1:
                 errors.append(f'unreferenced top-level definition: {node.name} line {node.lineno}')
 
-    if 'KITCHEN_UI_VERSION = "A3.0b FIX1 R50.10 · 小K SHOPPING IDENTITY MATCH FIX"' not in source:
-        errors.append('Kitchen UI version marker is not R50.10 · 小K SHOPPING IDENTITY MATCH FIX')
+    if 'KITCHEN_UI_VERSION = "A3.0b FIX1 R50.10b · 小K ID + RUNTIME CLEANUP FIX"' not in source:
+        errors.append('Kitchen UI version marker is not R50.10b · 小K ID + RUNTIME CLEANUP FIX')
 
 if errors:
     print('[STATIC-AUDIT] FAIL')

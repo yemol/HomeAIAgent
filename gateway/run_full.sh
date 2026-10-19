@@ -8,20 +8,11 @@ source ./homeai_runtime.sh
 homeai_migrate_legacy_env "./.env"
 homeai_require_config
 homeai_require_complete_config
-homeai_enforce_standard_voice
+homeai_require_local_speech_profile
 homeai_activate_runtime "./requirements.txt"
 homeai_source_config
 
-# Refuse to start with a stale or foreign TTS pairing.
-if [ "${VOLCENGINE_TTS_RESOURCE_ID:-}" != "seed-tts-2.0" ] || \
-   [ "${VOLCENGINE_TTS_VOICE:-}" != "zh_female_vv_uranus_bigtts" ]; then
-  echo "[FAIL] Active Volc TTS pairing is not the validated standard voice."
-  echo "[FAIL] resource=${VOLCENGINE_TTS_RESOURCE_ID:-<unset>}"
-  echo "[FAIL] voice=${VOLCENGINE_TTS_VOICE:-<unset>}"
-  exit 4
-fi
-
-echo "[CONFIG-GUARD] active standard voice confirmed: seed-tts-2.0 + zh_female_vv_uranus_bigtts"
+# Local-native speech profile is validated above. No cloud speech guard remains.
 
 TRANSPORT="${OPENCLAW_TRANSPORT:-embedded_ssh}"
 LOCAL_PORT="${OPENCLAW_LOCAL_PORT:-18790}"
