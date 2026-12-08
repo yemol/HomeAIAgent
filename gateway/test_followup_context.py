@@ -85,20 +85,24 @@ def test_decision_parser_fail_closed() -> None:
     assert parse_followup_decision('')[0] == "ignore"
 
 
-def test_prompt_is_strict_context_gate() -> None:
+def test_prompt_is_balanced_context_gate() -> None:
     prompt = build_followup_judge_prompt(
         [{"user": "推荐一个晚餐", "assistant": "番茄牛肉盖饭。"}],
         "牛肉可以换鸡肉吗？",
     )
-    assert "必须和当前上下文存在明确逻辑关系" in prompt
-    assert "有歧义时选择 ignore" in prompt
+    assert "自然、适度宽松的多轮交流" in prompt
+    assert "只拦截明显脱离上下文的语音" in prompt
+    assert "边界情况不要过分苛刻" in prompt
+    assert "独立的新话题" in prompt
+    assert "文本无法可靠识别说话人" in prompt
     assert "牛肉可以换鸡肉吗" in prompt
-    assert '"decision":"continue"|"ignore"' in prompt
+    assert '"decision":"continue"' in prompt
+    assert '"decision":"ignore"' in prompt
 
 
 if __name__ == "__main__":
     test_state_window_and_history()
     test_latched_long_utterance_authorization()
     test_decision_parser_fail_closed()
-    test_prompt_is_strict_context_gate()
+    test_prompt_is_balanced_context_gate()
     print("[PASS] follow-up context state/judge helpers")

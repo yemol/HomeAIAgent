@@ -27,6 +27,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from tts_number_normalizer import normalize_for_tts
+
 
 class VoiceEdgeError(RuntimeError):
     """Connection, configuration, authentication, or invalid-audio failure."""
@@ -51,6 +53,8 @@ class VoiceEdgeSettings:
     asr_timeout: float = 30.0
     max_wav_bytes: int = 24 * 1024 * 1024
     strict_stream: bool = True
+    # R2 direct-replacement: enabled by default; env can explicitly disable.
+    normalize_numbers: bool = True
     # Short utterances only; volatile in-memory PCM, never written to disk.
     tts_cache_max_bytes: int = 12 * 1024 * 1024
     tts_cache_ttl_sec: int = 600
@@ -73,6 +77,8 @@ class VoiceEdgeSettings:
             asr_timeout=float(os.getenv("VOICE_EDGE_ASR_TIMEOUT", "30")),
             strict_stream=os.getenv("VOICE_EDGE_STRICT_STREAM", "true").strip().lower()
             in {"1", "true", "yes", "on"},
+            normalize_numbers=os.getenv("VOICE_EDGE_TTS_NORMALIZE_NUMBERS", "true").strip().lower()
+            in {"1", "true", "yes", "on"},
             tts_cache_max_bytes=int(os.getenv("VOICE_EDGE_TTS_CACHE_MB", "12")) * 1024 * 1024,
             tts_cache_ttl_sec=int(os.getenv("VOICE_EDGE_TTS_CACHE_TTL_SEC", "600")),
             tts_cache_max_chars=int(os.getenv("VOICE_EDGE_TTS_CACHE_MAX_CHARS", "28")),
@@ -86,8 +92,8 @@ class VoiceEdgeSettings:
             raise VoiceEdgeError("VOICE_EDGE_URL 需明确配置为 http(s)://回环地址:端口")
         if parts.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise VoiceEdgeError("VOICE_EDGE_URL 必须使用本机回环地址，禁止直连 Air 局域网地址")
-        if self.voice != "vivian":
-            raise VoiceEdgeError("当前 Voice Edge 主音色固定为 vivian")
+        if self.voice not in {"vivian", "yue"}:
+            raise VoiceEdgeError("Voice Edge 主音色仅支持 vivian 或 yue")
         if self.output_rate != 24000:
             raise VoiceEdgeError("本地原生高音质模式固定使用 Voice Edge 24kHz，不允许下采样")
         if not 50 <= self.chunk_chars <= 240:
@@ -119,15 +125,49 @@ class VoiceEdgeSettings:
         return "Bearer " + self.token_file.read_text(encoding="utf-8").strip()
 
 
+# Recognize likely atomic spoken spans, not arbitrary identifiers.  If one
+# overlaps a chunk boundary, we move the cut without changing the actual text.
+# A deliberately conservative, non-semantic safeguard for long spoken numbers.
+_ATOMIC_NUMERIC = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:19|20)\d{2}年(?:\d{1,2}月(?:\d{1,2}日)?)?"
+    r"|\d{1,2}月\d{1,2}日"
+    r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+    r"|\d{1,2}:\d{2}(?::\d{2})?"
+    r"|\d{1,3}(?:\.\d{1,3}){3}"
+    r"|[¥￥]?[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[%％元])?"
+    r"|[¥￥]?[+-]?\d+(?:\.\d+)?(?:[%％元℃]|°C)?"
+    r")(?![A-Za-z0-9_])"
+)
+
+
+def _is_numeric_punctuation(text: str, idx: int) -> bool:
+    """Do not use thousands commas or time colons as sentence boundaries."""
+    if not (0 < idx < len(text) - 1):
+        return False
+    return (text[idx] in ',:' and text[idx - 1].isdigit()
+            and text[idx + 1].isdigit())
+
+
 def _split_one(text: str, limit: int) -> tuple[str, str]:
     if len(text) <= limit:
         return text.strip(), ""
     window = text[:limit]
-    points = [m.end() for m in re.finditer(r"[。！？!?；;，,、：:\n]", window)]
+    points = [m.end() for m in re.finditer(r"[。！？!?；;，,、：:\n]", window)
+              if not _is_numeric_punctuation(text, m.start())]
     cut = points[-1] if points and points[-1] >= max(6, limit // 3) else 0
     if not cut:
         spaces = [m.end() for m in re.finditer(r"\s+", window)]
         cut = spaces[-1] if spaces and spaces[-1] >= max(6, limit // 3) else limit
+
+    # The initial boundary might bisect a token, even when punctuation itself
+    # was safe. Move before it when possible, otherwise after the entire token.
+    # The rare over-limit atomic span is preferable to pronouncing half a date.
+    for token in _ATOMIC_NUMERIC.finditer(text):
+        if token.start() < cut < token.end():
+            cut = token.start() if token.start() >= max(1, limit // 3) else token.end()
+            break
+    cut = max(1, cut)
     return text[:cut].strip(), text[cut:].lstrip()
 
 
@@ -223,6 +263,11 @@ async def voice_edge_health(cfg: VoiceEdgeSettings) -> dict:
         result = response.json()
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise VoiceEdgeError("Voice Edge health 响应不正确")
+    voices = result.get('voices')
+    if cfg.voice == 'yue' and (result.get('backend') != 'apple' or not isinstance(voices, list) or 'yue' not in voices):
+        raise VoiceEdgeError('Air 未启用 Apple Yue 后端')
+    if isinstance(voices, list) and cfg.voice not in voices:
+        raise VoiceEdgeError('Air 当前后端不支持配置音色')
     return result
 
 
@@ -437,8 +482,14 @@ async def voice_edge_tts_piece_pcm(
     text = str(text or "").strip()
     if not text:
         raise VoiceEdgeError("TTS 文本为空")
+    # The payload alone changes. Caller-visible transcripts/history remain intact.
+    original_text = text
+    if cfg.normalize_numbers:
+        text = normalize_for_tts(text)
     cfg.validate()
-    cache_key = _tts_cache_key(text, cfg)
+    # Preserve original privacy policy: never cache utterances rewritten from
+    # numeric or otherwise specially formatted source text.
+    cache_key = _tts_cache_key(text, cfg) if text == original_text else None
     cached = _tts_cache_get(cache_key)
     if cached is not None:
         print(f"[VOICE-EDGE-CACHE] hit chars={len(text)} bytes={len(cached)} rate=24000", flush=True)
@@ -460,7 +511,7 @@ async def voice_edge_tts_piece_pcm(
                     response.raise_for_status()
                     header_ms = round((time.perf_counter() - started) * 1000)
                     actual_voice = response.headers.get("X-Voice-Used", "").strip().lower()
-                    if actual_voice and actual_voice != cfg.voice:
+                    if (actual_voice or cfg.voice == 'yue') and actual_voice != cfg.voice:
                         raise VoiceEdgeError("Voice Edge 使用的实际音色不匹配")
                     ctype = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
                     audio = bytearray()
@@ -514,6 +565,9 @@ async def voice_edge_tts_piece_pcm(
         if endpoint == "/v1/tts":
             response = await http_client.post(cfg.base_url + endpoint, headers=headers, json=payload)
             response.raise_for_status()
+            actual_voice = response.headers.get('X-Voice-Used', '').strip().lower()
+            if (actual_voice or cfg.voice == 'yue') and actual_voice != cfg.voice:
+                raise VoiceEdgeError('Voice Edge 使用的实际音色不匹配')
             pcm, rate = decode_voice_wav(response.content)
             _tts_cache_put(cache_key, pcm, cfg)
             return pcm, rate
@@ -527,6 +581,8 @@ async def voice_edge_tts_piece_pcm(
 
 async def voice_edge_tts_pcm(text: str, cfg: VoiceEdgeSettings) -> tuple[bytes, int]:
     """Full-buffer local TTS for Kitchen/audio-cache and diagnostic consumers."""
+    # Numeric-aware split_text keeps dates, times and amounts whole; each
+    # completed piece is normalized just before its TTS HTTP request.
     pieces = split_text(text, cfg.chunk_chars)
     chunks: list[bytes] = []
     async with voice_edge_tts_batch_client(cfg) as tts_client:

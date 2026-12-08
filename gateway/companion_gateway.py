@@ -51,6 +51,8 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 from dotenv import load_dotenv
 
+from game_daily_archive import GameDailyArchive
+from news_broadcast import NewsQueue
 from openclaw_transport import OpenClawTransportConfig, OpenClawTransportManager
 from openclaw_voice_stream import (
     process_streamed_voice, StreamVoiceError, iter_continuous_pcm_blocks,
@@ -62,11 +64,20 @@ from voice_edge_tts import (
 )
 from kitchen_menu import KitchenMenuError, ensure_recipe_prep_first, load_kitchen_menu, match_recipe, parse_kitchen_menu, recipe_for
 from core.session import ClientSession
+from context.natural_dialog import (
+    natural_dialog_intent, natural_dialog_voice_quality,
+    natural_dialog_explicit_continuation,
+)
 from context.followup import (
     build_followup_judge_prompt, parse_followup_decision,
     followup_quick_action, is_semantically_empty_utterance,
 )
 from security.device_auth import AuthContext, DeviceAuthManager
+from sleep_briefing import (
+    sleep_voice_intent, sleep_intent_might_be_command,
+    build_sleep_intent_judge_prompt, parse_sleep_intent_judge_reply,
+    morning_recorded_label, reminder_sort_timestamp,
+)
 from ambient_sleep import (
     AMBIENT_SAMPLE_RATE,
     AmbientIntent,
@@ -250,18 +261,22 @@ INFO_MAX_AGE_HOURS = int(os.getenv("HOMEAI_INFO_MAX_AGE_HOURS", "96"))
 # 09:00, 12:00, 16:00, and 22:00.
 INFO_SCHEDULE_TIMEZONE = os.getenv("HOMEAI_INFO_TIMEZONE", "Asia/Taipei").strip()
 INFO_ALLOWED_HOURS = frozenset([9, 12, 16, 22])
+# Independent of Info fetch, archive, reminder and voice-wake configuration.
+def _news_flag(name: str, default: str = "1") -> bool:
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+NEWS_ENABLED = _news_flag("HOMEAI_NEWS_BROADCAST_ENABLED")
+NEWS_CATEGORIES = frozenset(c for c in ("game", "finance") if _news_flag("HOMEAI_NEWS_BROADCAST_" + c.upper())) if NEWS_ENABLED else frozenset()
+NEWS_DURING_SLEEP = _news_flag("HOMEAI_NEWS_BROADCAST_DURING_SLEEP", "0")
+NEWS_QUEUE: NewsQueue | None = None
 
 # Each category is an independent machine-data request. Retry only on failure;
 # valid empty feeds (0 items) are accepted and are not retried.
 INFO_CATEGORY_ORDER = ("game", "finance")
 INFO_CATEGORY_RETRY_DELAYS_SEC = (0, 5, 15)
 
-# Screen protection. The Gateway is the wall-clock authority so the
-# StickS3 does not need NTP/Internet time of its own.
-DISPLAY_SLEEP_HOUR = 1
-DISPLAY_SLEEP_MINUTE = 5
-DISPLAY_WAKE_HOUR = 9
-DISPLAY_WAKE_MINUTE = 0
+# Display sleep follows the persistent user-controlled Sleep Briefing state.
+# There is deliberately no wall-clock auto-sleep or auto-wake transition.
 
 # Display command handshake.
 # "sent" is not considered success. The device must report status=applied
@@ -332,6 +347,30 @@ AUDIO_ROUTE_RECONNECT_POLL_SEC = 0.10
 FOLLOWUP_TIMEOUT_SEC = max(3.0, min(30.0, float(
     os.getenv("HOMEAI_FOLLOWUP_TIMEOUT_SEC", "15")
 )))
+# R3.1d: The primary HomeAgent defaults to rolling natural conversation on
+# EVERY deliberate wake. This is not an always-open microphone: each reply
+# grants one finite, device-token-protected no-wake window, and an idle timeout
+# ends that listening window. A later deliberate wake re-enables the same mode.
+# Other devices (Mini/Kitchen) retain their original flow. The flag allows
+# an immediate compatibility rollback without replacing any Gateway files.
+NATURAL_DIALOG_DEFAULT_ON = (
+    os.getenv("HOMEAI_NATURAL_DIALOG_DEFAULT_ON", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+# R3.2: A no-wake follow-up must actually connect to the spoken context.
+# Keep rolling capture, but restore the already isolated AI Context Judge for
+# anything other than a narrow, unambiguous continuation control.
+# Disable ONLY for temporary compatibility/latency rollback.
+NATURAL_DIALOG_CONTEXT_GATE = (
+    os.getenv("HOMEAI_NATURAL_DIALOG_CONTEXT_GATE", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+NATURAL_DIALOG_LISTEN_SEC = max(10.0, min(60.0, float(
+    os.getenv("HOMEAI_NATURAL_DIALOG_LISTEN_SEC", "30")
+)))
+NATURAL_DIALOG_MAX_SEC = max(0.0, float(
+    os.getenv("HOMEAI_NATURAL_DIALOG_MAX_SEC", "0")
+))  # 0 = no cumulative time limit; optional positive safety cap remains supported
 FOLLOWUP_AUDIO_FENCE_SEC = max(0.0, min(2.0, float(
     os.getenv("HOMEAI_FOLLOWUP_AUDIO_FENCE_SEC", "0.5")
 )))
@@ -451,6 +490,10 @@ class ReminderRecord:
     attempts: int = 0
     next_attempt_at: float = 0.0
     last_error: str = ""
+    # Preserve the original source, but replay sleeping reminders to the device
+    # where the user explicitly said “我起床了”. These fields survive restarts.
+    sleep_deferred: bool = False
+    morning_target_device_id: str = ""
 
 
 @dataclass
@@ -499,8 +542,11 @@ REMINDER_PENDING: list[ReminderRecord] = []
 REMINDER_DELIVERED: list[dict[str, str]] = []
 REMINDER_DELIVERED_KEYS: set[str] = set()
 REMINDER_LOCK: asyncio.Lock | None = None
+REMINDER_SLEEP_ACTIVE = False
+REMINDER_SLEEP_SINCE = ""
 FEED_ITEMS: list[FeedItem] = []
 FEED_ITEM_HISTORY: dict[str, FeedItem] = {}
+GAME_DAILY_ARCHIVE: GameDailyArchive | None = None
 FEED_REVISION = "boot"
 
 # Keep independent last-good state for game and finance so one broken
@@ -528,7 +574,7 @@ MODE = os.getenv("P0_MODE", "full").strip().lower()
 # KitchenTerminal A3.0b FIX1. The iPad loads its UI from this same Gateway process.
 # KitchenTerminal includes the validated “问逐光” PTT Q&A pipeline.
 KITCHEN_PROTOCOL = "homeai-kitchen/1.9"
-KITCHEN_UI_VERSION = "A3.0b FIX1 R50.10b · 小K ID + RUNTIME CLEANUP FIX"
+KITCHEN_UI_VERSION = "A3.0b FIX1 R50.10b · 今日菜谱读取诊断修复 20261021"
 # Baseline compatibility marker: A3.0b FIX1 R49 · 小K COOKING COCKPIT
 KITCHEN_HTTP_PATH = os.getenv("HOMEAI_KITCHEN_HTTP_PATH", "/kitchen").strip() or "/kitchen"
 KITCHEN_WS_PATH = os.getenv("HOMEAI_KITCHEN_WS_PATH", "/kitchen/ws").strip() or "/kitchen/ws"
@@ -669,6 +715,20 @@ def _normalize_notification_compare_text(value: str) -> str:
 def _notification_text_digest(value: str) -> str:
     normalized = _normalize_notification_compare_text(value)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+# OpenClaw background learning can append an ordinary assistant transcript row
+# (e.g. "💾 Learned: updated ...") to the same session as real reminders.
+# The history API does not always distinguish those rows by event metadata.
+# Only suppress this explicit INTERNAL STATUS ENVELOPE in the async notification
+# route; normal voice/chat replies and genuine scheduled reminders are untouched.
+_INTERNAL_LEARNING_STATUS_RE = re.compile(r"^(?:💾\ufe0f?\s*)?Learned\s*:", re.I)
+
+
+def _is_internal_learning_status_text(value: Any) -> bool:
+    return bool(_INTERNAL_LEARNING_STATUS_RE.match(
+        _normalize_notification_compare_text(value)
+    ))
 
 
 def _history_message_text(message: Any) -> str:
@@ -1014,7 +1074,7 @@ def _notification_record_from_history_message(
     source_openclaw_user: str = "",
 ) -> ReminderRecord | None:
     text = _normalize_reminder_text(_history_message_text(message))
-    if not text:
+    if not text or _is_internal_learning_status_text(text):
         return None
     message_key = _history_message_identity(message)
     if not message_key:
@@ -1035,15 +1095,23 @@ def _notification_record_from_history_message(
 
 
 def load_reminder_queue() -> None:
+    global REMINDER_SLEEP_ACTIVE, REMINDER_SLEEP_SINCE
+    REMINDER_SLEEP_ACTIVE = False
+    REMINDER_SLEEP_SINCE = ""
     REMINDER_PENDING.clear()
     REMINDER_DELIVERED.clear()
     REMINDER_DELIVERED_KEYS.clear()
+    suppressed_learning_statuses = 0
 
     if not REMINDER_QUEUE_FILE.exists():
         return
 
     try:
         body = json.loads(REMINDER_QUEUE_FILE.read_text(encoding="utf-8"))
+        sleep_state = body.get("sleep_mode") or {}
+        if isinstance(sleep_state, dict):
+            REMINDER_SLEEP_ACTIVE = sleep_state.get("active") is True
+            REMINDER_SLEEP_SINCE = str(sleep_state.get("since") or "")
         for raw in body.get("pending") or []:
             if not isinstance(raw, dict):
                 continue
@@ -1064,10 +1132,18 @@ def load_reminder_queue() -> None:
                     attempts=max(0, int(raw.get("attempts") or 0)),
                     next_attempt_at=max(0.0, float(raw.get("next_attempt_at") or 0.0)),
                     last_error=str(raw.get("last_error") or ""),
+                    sleep_deferred=raw.get("sleep_deferred") is True,
+                    morning_target_device_id=str(raw.get("morning_target_device_id") or ""),
                 )
             except Exception:
                 continue
             if record.reminder_id and record.dedup_key and record.text:
+                if REMINDER_SLEEP_ACTIVE:
+                    record.sleep_deferred = True
+                    record.morning_target_device_id = ""
+                if _is_internal_learning_status_text(record.text):
+                    suppressed_learning_statuses += 1
+                    continue
                 REMINDER_PENDING.append(record)
 
         for raw in (body.get("delivered") or [])[-REMINDER_DELIVERED_HISTORY:]:
@@ -1085,9 +1161,16 @@ def load_reminder_queue() -> None:
             REMINDER_DELIVERED.append(item)
             REMINDER_DELIVERED_KEYS.add(key)
 
+        if suppressed_learning_statuses:
+            print(
+                f"[NOTIFY-SILENT] removed {suppressed_learning_statuses} queued "
+                "OpenClaw learning status message(s); history is retained"
+            )
+            save_reminder_queue()
         print(
             f"[NOTIFY] queue loaded pending={len(REMINDER_PENDING)} "
-            f"delivered_history={len(REMINDER_DELIVERED)}"
+            f"delivered_history={len(REMINDER_DELIVERED)} "
+            f"sleep_active={REMINDER_SLEEP_ACTIVE}"
         )
     except Exception as exc:
         print(
@@ -1100,8 +1183,9 @@ def save_reminder_queue() -> bool:
     try:
         HOMEAI_DATA_DIR.mkdir(parents=True, exist_ok=True)
         body = {
-            "version": 3,
+            "version": 4,
             "saved_at": _iso_now(),
+            "sleep_mode": {"active": REMINDER_SLEEP_ACTIVE, "since": REMINDER_SLEEP_SINCE},
             "pending": [asdict(item) for item in REMINDER_PENDING],
             "delivered": REMINDER_DELIVERED[-REMINDER_DELIVERED_HISTORY:],
         }
@@ -1116,6 +1200,69 @@ def save_reminder_queue() -> bool:
     except OSError as exc:
         print(f"[NOTIFY-WARN] queue write failed: {exc}")
         return False
+
+
+async def _apply_sleep_briefing_voice_command(intent: str, device_id: str) -> str:
+    """Persist sleep state and any queue annotations in one atomic queue file.
+
+    Caller owns an authenticated foreground voice session (Main/Mini/Kitchen).
+    The unchanged OpenClaw notification-listener queue is the sole source of
+    catch-up messages.  If a disk write fails, do not acknowledge success.
+    """
+    global REMINDER_SLEEP_ACTIVE, REMINDER_SLEEP_SINCE
+    assert REMINDER_LOCK is not None
+    async with REMINDER_LOCK:
+        if intent == "sleep":
+            if REMINDER_SLEEP_ACTIVE:
+                return "已经在休息模式了，有新的普通提醒我会继续帮你记下来。晚安。"
+            before = (REMINDER_SLEEP_ACTIVE, REMINDER_SLEEP_SINCE)
+            previous = [(r, r.sleep_deferred, r.morning_target_device_id) for r in REMINDER_PENDING]
+            REMINDER_SLEEP_ACTIVE = True
+            REMINDER_SLEEP_SINCE = _iso_now()
+            for record in REMINDER_PENDING:
+                record.sleep_deferred = True
+                record.morning_target_device_id = ""
+            if not save_reminder_queue():
+                REMINDER_SLEEP_ACTIVE, REMINDER_SLEEP_SINCE = before
+                for record, deferred, target in previous:
+                    record.sleep_deferred, record.morning_target_device_id = deferred, target
+                return "抱歉，休息模式未能保存，我还不能保证暂存提醒，请稍后再试。"
+            print(f"[SLEEP] entered device={device_id} pending={len(REMINDER_PENDING)}")
+            _reconcile_display_after_sleep_command("sleep")
+            return "好的，晚安。普通提醒我会先记下来，你说已经起来时，我会按记录时间告诉你。"
+
+        if intent == "wake":
+            previous = [(r, r.morning_target_device_id) for r in REMINDER_PENDING]
+            before = (REMINDER_SLEEP_ACTIVE, REMINDER_SLEEP_SINCE)
+            REMINDER_SLEEP_ACTIVE = False
+            REMINDER_SLEEP_SINCE = ""
+            catchup = [r for r in REMINDER_PENDING if r.sleep_deferred]
+            # Repeating the explicit wake command on another terminal is a
+            # deliberate hand-off if the original waking device is unavailable.
+            for record in catchup:
+                record.morning_target_device_id = device_id
+            if not save_reminder_queue():
+                REMINDER_SLEEP_ACTIVE, REMINDER_SLEEP_SINCE = before
+                for record, target in previous:
+                    record.morning_target_device_id = target
+                return "抱歉，起床状态未能保存，暂存提醒仍然保留，请再试一次。"
+            print(f"[SLEEP] awake device={device_id} queued_catchup={len(catchup)}")
+            _reconcile_display_after_sleep_command("wake")
+            if catchup:
+                return f"早上好！休息期间有{len(catchup)}条暂存提醒，我会按记录时间逐条为你补报。"
+            return "早上好！休息期间没有待补报的提醒。"
+
+        raise ValueError(f"unsupported sleep briefing command: {intent}")
+
+
+def _reminder_morning_spoken_text(record: ReminderRecord) -> str:
+    if not record.sleep_deferred:
+        return _reminder_spoken_text(record.text)
+    timestamp = morning_recorded_label(
+        record.fired_at, record.received_at, record.scheduled_at,
+        INFO_SCHEDULE_TIMEZONE,
+    )
+    return f"补报提醒，{timestamp}记录：{_reminder_spoken_text(record.text)}"
 
 
 OPENCLAW_BASE_URL = os.getenv("OPENCLAW_BASE_URL", "http://127.0.0.1:18790").rstrip("/")
@@ -2268,6 +2415,11 @@ async def _enqueue_async_notification(
         source_openclaw_user=source_openclaw_user,
     )
     if record is None:
+        if _is_internal_learning_status_text(_history_message_text(message)):
+            print(
+                f"[NOTIFY-SILENT] OpenClaw learning status not sent to speaker "
+                f"session={session_key}"
+            )
         return True
 
     assert REMINDER_LOCK is not None
@@ -2279,6 +2431,8 @@ async def _enqueue_async_notification(
         if duplicate:
             print(f"[NOTIFY] duplicate transcript message ignored id={record.reminder_id}")
             return True
+        if REMINDER_SLEEP_ACTIVE:
+            record.sleep_deferred = True
         REMINDER_PENDING.append(record)
         if not save_reminder_queue():
             REMINDER_PENDING[:] = [
@@ -3192,6 +3346,7 @@ async def refresh_info_from_skill(
     FEED_REVISION = new_revision
 
     _remember_feed_history()
+    _capture_game_daily_archive()
     save_info_skill_cache()
 
     if failed:
@@ -3456,52 +3611,30 @@ def seconds_until_next_info_poll(now: datetime | None = None) -> tuple[float, da
     return max(0.0, (target - now).total_seconds()), target
 
 
-def display_sleep_window_active(now: datetime | None = None) -> bool:
-    tz = _info_schedule_tz()
-    if now is None:
-        now = datetime.now(tz)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=tz)
-    else:
-        now = now.astimezone(tz)
-
-    minute_of_day = now.hour * 60 + now.minute
-    sleep_minute = DISPLAY_SLEEP_HOUR * 60 + DISPLAY_SLEEP_MINUTE
-    wake_minute = DISPLAY_WAKE_HOUR * 60 + DISPLAY_WAKE_MINUTE
-    return sleep_minute <= minute_of_day < wake_minute
-
-
-def next_display_transition_at(now: datetime | None = None) -> datetime:
-    tz = _info_schedule_tz()
-    if now is None:
-        now = datetime.now(tz)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=tz)
-    else:
-        now = now.astimezone(tz)
-
-    sleep_today = now.replace(
-        hour=DISPLAY_SLEEP_HOUR,
-        minute=DISPLAY_SLEEP_MINUTE,
-        second=0,
-        microsecond=0,
-    )
-    wake_today = now.replace(
-        hour=DISPLAY_WAKE_HOUR,
-        minute=DISPLAY_WAKE_MINUTE,
-        second=0,
-        microsecond=0,
-    )
-
-    if now < sleep_today:
-        return sleep_today
-    if now < wake_today:
-        return wake_today
-    return sleep_today + timedelta(days=1)
-
-
 def _desired_display_sleeping() -> bool:
-    return display_sleep_window_active()
+    """One persistent source of truth: user-controlled sleep, never clock time."""
+    return REMINDER_SLEEP_ACTIVE
+
+
+def _reconcile_display_after_sleep_command(intent: str) -> None:
+    """Reconcile companion screens after a *persisted* foreground command.
+
+    Device ACK and retries are owned by the existing display-policy engine;
+    tasks are not awaited while the notification state lock is held.  A sleep
+    command during speech may be ACKed pending until device playback finishes.
+    """
+    for session in list(ACTIVE_SESSIONS):
+        if getattr(session, "device_role", None) != "companion":
+            continue
+        try:
+            if _supports_display_policy(session):
+                start_display_policy_task(session, reason=f"voice_{intent}")
+        except Exception as exc:
+            # Sleep state and pending reminders were already saved: a screen
+            # reconciliation failure must not turn a saved action into silence.
+            print(f"[DISPLAY-WARN] voice sleep reconcile failed "
+                  f"device={getattr(session, 'device_id', '?')} "
+                  f"error={type(exc).__name__}: {exc}")
 
 
 def _drain_display_ack_queue(session: "ClientSession") -> None:
@@ -3543,7 +3676,7 @@ async def _wait_for_matching_display_ack(
 async def ensure_display_policy(
     session: "ClientSession",
     *,
-    reason: str = "night_schedule",
+    reason: str = "sleep_mode",
 ) -> bool:
     """Send sleep/wake policy and require a device execution ACK.
 
@@ -3711,7 +3844,7 @@ def start_display_policy_task(
 
 async def broadcast_display_policy(
     *,
-    reason: str = "night_schedule",
+    reason: str = "sleep_mode",
 ) -> None:
     sessions = [
         s
@@ -3741,39 +3874,11 @@ async def broadcast_display_policy(
             )
 
 
-async def display_schedule_loop() -> None:
-    # Exact night window: 01:05 <= local time < 09:00.
-    while True:
-        now = datetime.now(_info_schedule_tz())
-        target = next_display_transition_at(now)
-        wait_sec = max(0.0, (target - now).total_seconds())
-
-        print(
-            f"[DISPLAY] next transition={target.isoformat()} "
-            f"wait={int(wait_sec)}s"
-        )
-        await asyncio.sleep(wait_sec)
-
-        # Never intentionally run before the exact wall-clock transition.
-        while datetime.now(_info_schedule_tz()) < target:
-            await asyncio.sleep(0.05)
-
-        try:
-            await broadcast_display_policy(reason="night_schedule_transition")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            print(
-                f"[DISPLAY-WARN] transition failed: "
-                f"{type(exc).__name__}: {exc}"
-            )
-
-
 async def display_reconcile_loop() -> None:
     """Periodic non-token watchdog for display policy.
 
     This costs no LLM/OpenClaw tokens. It simply asks the connected device to
-    re-confirm the current sleep/wake policy every five minutes.
+    re-confirm the *persistent voice-controlled* sleep/wake policy every five minutes.
 
     The command is not sent while a confirmed manual wake is in progress on
     the firmware side; the device will return pending/manual state and later
@@ -3848,6 +3953,39 @@ async def _sleep_until_not_early(target: datetime) -> None:
 
 
 
+def _capture_game_daily_archive() -> None:
+    if GAME_DAILY_ARCHIVE is None:
+        return
+    try:
+        GAME_DAILY_ARCHIVE.capture(FEED_ITEMS, datetime.now(_info_schedule_tz()))
+    except Exception as exc:
+        print(f"[GAME-DAILY-WARN] capture failed: {type(exc).__name__}: {exc}")
+
+
+async def game_daily_archive_loop() -> None:
+    # Independent of OpenClaw, display sleep and the four refresh slots.
+    # Reconcile current feed at startup and at midnight; retry local/iCloud
+    # writes even when a scheduled refresh fails or the tunnel is offline.
+    last_seen = None
+    while True:
+        try:
+            archive = GAME_DAILY_ARCHIVE
+            if archive is not None:
+                today = datetime.now(_info_schedule_tz()).date().isoformat()
+                key = (today, FEED_REVISION)
+                if key != last_seen:
+                    _capture_game_daily_archive()
+                    last_seen = key
+                else:
+                    archive.flush()
+                await asyncio.to_thread(archive.export_pending, today)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[GAME-DAILY-WARN] reconciliation failed: {type(exc).__name__}: {exc}")
+        await asyncio.sleep(60)
+
+
 async def info_skill_poll_loop() -> None:
     # Gateway restart is cache-only for Info. Do NOT spend tokens on a
     # forced startup refresh. The already-loaded last-good cache is served to
@@ -3888,6 +4026,7 @@ async def info_skill_poll_loop() -> None:
                 f"{actual.isoformat()} slot={slot_label}"
             )
 
+            before_news = list(FEED_ITEMS)
             snapshot_started = actual
             _begin_startup_info_snapshot(
                 snapshot_started,
@@ -3936,8 +4075,15 @@ async def info_skill_poll_loop() -> None:
                 )
                 raise
 
+            after_news = list(FEED_ITEMS)
             if changed:
                 await broadcast_info_sync_when_idle()
+            if NEWS_QUEUE is not None and succeeded:
+                try:
+                    count = NEWS_QUEUE.ingest(before_news, after_news, succeeded, slot_label, NEWS_CATEGORIES)
+                    print(f"[NEWS] slot={slot_label} queued={count}")
+                except Exception as exc:
+                    print(f"[NEWS-WARN] queue persist failed: {type(exc).__name__}")
 
         except asyncio.CancelledError:
             raise
@@ -6364,6 +6510,64 @@ async def _cleanup_followup_judge_session(session_key: str) -> None:
         )
 
 
+# Cleanup of isolated Context Judge sessions must not hold up the next user
+# turn if OpenClaw is busy. Keep strong refs until each RPC finishes.
+_followup_judge_cleanup_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _followup_judge_is_timeout(reason: str) -> bool:
+    return reason in {
+        "judge_error:ReadTimeout",
+        "judge_error:ConnectTimeout",
+        "judge_error:TimeoutException",
+        "judge_error:TimeoutError",
+    }
+
+
+async def _arm_followup_timeout_retry(session: ClientSession, reason: str) -> bool:
+    """One new, bounded 15s capture opportunity after Judge *timeout* only.
+
+    This does NOT approve or replay the failed utterance and does not alter
+    the independent 12-second OpenClaw judgment deadline.
+    """
+    arm_id = session.followup.rearm_after_judge_timeout(FOLLOWUP_TIMEOUT_SEC)
+    if not arm_id:
+        return False
+    await send_json(session.ws, {
+        "type": "followup.arm",
+        "timeout_ms": int(FOLLOWUP_TIMEOUT_SEC * 1000),
+        "arm_id": arm_id,
+    })
+    print(
+        f"[FOLLOWUP-REARM] reason={reason} device={session.device_id} "
+        f"timeout={FOLLOWUP_TIMEOUT_SEC:.1f}s arm_id={arm_id} retries=1"
+    )
+    return True
+
+
+async def _rearm_natural_dialog_candidate(session: ClientSession, reason: str) -> bool:
+    """Rearm fresh one-use token after up to two low-quality VAD artifacts."""
+    if not session.natural_dialog.noise_retry():
+        session.followup.reset_chain("natural_dialog_noise_limit")
+        print(f"[NATURAL-DIALOG] stop reason=low_quality_limit device={session.device_id}")
+        return False
+    arm_id = session.followup.arm(NATURAL_DIALOG_LISTEN_SEC)
+    if not arm_id:
+        session.natural_dialog.stop("no_context")
+        return False
+    await send_json(session.ws, {
+        "type": "followup.arm",
+        "timeout_ms": int(NATURAL_DIALOG_LISTEN_SEC * 1000),
+        "arm_id": arm_id,
+    })
+    print(
+        f"[NATURAL-DIALOG] rearm reason={reason} device={session.device_id} "
+        f"window={NATURAL_DIALOG_LISTEN_SEC:.1f}s "
+        f"noise_strikes={session.natural_dialog.noise_strikes} arm_id={arm_id}"
+    )
+    return True
+
+
 async def _judge_followup_context(
     session: ClientSession,
     transcript: str,
@@ -6417,7 +6621,52 @@ async def _judge_followup_context(
         )
         return "ignore", f"judge_error:{type(exc).__name__}"
     finally:
-        await _cleanup_followup_judge_session(session_key)
+        # The isolated-session cleanup must not add another 2s to the user's
+        # wait when the OpenClaw Judge already hit its timeout.
+        task = asyncio.create_task(_cleanup_followup_judge_session(session_key))
+        _followup_judge_cleanup_tasks.add(task)
+        task.add_done_callback(_followup_judge_cleanup_tasks.discard)
+
+
+async def _judge_sleep_briefing_intent(transcript: str) -> str | None:
+    """Let OpenClaw interpret a plausible rest/wake expression, not execute it.
+
+    High-confidence JSON intent only. Failure/ambiguous language leaves sleep
+    unchanged. The existing isolated Context Judge session cleanup is reused;
+    no persistent Main/Kitchen/Mini conversation is polluted by this check.
+    """
+    session_key = _new_followup_judge_session_key()
+    headers = {"Content-Type": "application/json", "x-openclaw-session-key": session_key}
+    if OPENCLAW_TOKEN:
+        headers["Authorization"] = f"Bearer {OPENCLAW_TOKEN}"
+    payload = {
+        "model": OPENCLAW_MODEL,
+        "stream": False,
+        "messages": [{"role": "user", "content": build_sleep_intent_judge_prompt(transcript)}],
+    }
+    try:
+        async with _openclaw_http_client(FOLLOWUP_JUDGE_TIMEOUT_SEC) as client:
+            response = await _post_with_retry(
+                client, f"{OPENCLAW_BASE_URL}/v1/chat/completions",
+                attempts=1, headers=headers, json=payload,
+            )
+            body = response.json()
+        choices = body.get("choices") or []
+        if not choices:
+            return None
+        content = choices[0].get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+        intent = parse_sleep_intent_judge_reply(str(content))
+        print(f"[SLEEP-JUDGE] intent={intent or 'none'} (isolated natural-language check)")
+        return intent
+    except Exception as exc:
+        print(f"[SLEEP-JUDGE-WARN] skipped after {type(exc).__name__}: {exc}")
+        return None
+    finally:
+        task = asyncio.create_task(_cleanup_followup_judge_session(session_key))
+        _followup_judge_cleanup_tasks.add(task)
+        task.add_done_callback(_followup_judge_cleanup_tasks.discard)
 
 
 async def openclaw_chat(
@@ -7330,6 +7579,7 @@ def _reminder_session_available(
         session.recording
         or session.processing
         or session.playback_sequence_active
+        or bool(session.news_id)
     )
 
 
@@ -7395,7 +7645,7 @@ async def _deliver_reminder_to_device(
             await _send_reminder_overlay(session, record)
             overlay_sent = True
 
-        spoken = _reminder_spoken_text(record.text)
+        spoken = _reminder_morning_spoken_text(record)
         tts_started = time.perf_counter()
         sink, pcm, sample_rate, tts_stats = await synthesize_and_play_local_speech(
             session, spoken
@@ -7448,7 +7698,7 @@ def _kitchen_reminder_available() -> bool:
 
 
 async def _deliver_reminder_to_kitchen(record: ReminderRecord) -> None:
-    spoken = _reminder_spoken_text(record.text)
+    spoken = _reminder_morning_spoken_text(record)
     event = await _kitchen_speak(
         spoken,
         kind="timer",
@@ -7470,10 +7720,38 @@ async def reminder_dispatch_loop() -> None:
 
             assert REMINDER_LOCK is not None
             async with REMINDER_LOCK:
-                for item in REMINDER_PENDING:
-                    if item.next_attempt_at <= now:
-                        record = item
-                        break
+                # Last-resort guard for rows persisted by older Gateway builds,
+                # or inserted while the listener was already running.
+                silent = [
+                    item for item in REMINDER_PENDING
+                    if _is_internal_learning_status_text(item.text)
+                ]
+                if silent:
+                    REMINDER_PENDING[:] = [
+                        item for item in REMINDER_PENDING
+                        if not _is_internal_learning_status_text(item.text)
+                    ]
+                    save_reminder_queue()
+                    print(
+                        f"[NOTIFY-SILENT] dropped {len(silent)} stale learning "
+                        "status message(s) before playback"
+                    )
+                if not REMINDER_SLEEP_ACTIVE:
+                    # Catch-up items must precede ordinary, newly arrived
+                    # reminders. Sort by the original recorded time, not by
+                    # source device, event key, or queue insertion order.
+                    eligible = [
+                        item for item in REMINDER_PENDING
+                        if item.next_attempt_at <= now
+                        and (not item.sleep_deferred or item.morning_target_device_id)
+                    ]
+                    if eligible:
+                        record = min(eligible, key=lambda item: (
+                            0 if item.sleep_deferred else 1,
+                            reminder_sort_timestamp(
+                                item.fired_at, item.received_at, item.scheduled_at,
+                            ),
+                        ))
 
             if record is None:
                 await asyncio.sleep(0.5)
@@ -7483,12 +7761,12 @@ async def reminder_dispatch_loop() -> None:
             # queue. Old A1 records have no source_device_id and intentionally
             # migrate to the primary HomeAgent instead of being guessed/broadcast.
             target_device_id = (
-                str(record.source_device_id or "").strip()
-                or HOMEAI_PRIMARY_DEVICE_ID
-            )
-            # Route by terminal ownership, not by semantic content. Main/Mini
-            # reminders return to their exact companion. Kitchen reminders are
-            # queued only on KitchenTerminal's own iPad audio path.
+                str(record.morning_target_device_id or "").strip()
+                if record.sleep_deferred else str(record.source_device_id or "").strip()
+            ) or HOMEAI_PRIMARY_DEVICE_ID
+            # Ordinary reminders return to their original terminal. An explicit
+            # morning wake-up temporarily overrides only the playback target;
+            # the original device provenance stays intact in the queue.
             session: ClientSession | None = None
             if target_device_id == KITCHEN_DEVICE_ID:
                 if not _kitchen_reminder_available():
@@ -7508,6 +7786,14 @@ async def reminder_dispatch_loop() -> None:
                     await asyncio.sleep(0.5)
                     continue
 
+            # Sleep may have begun while a target connection was resolved.
+            # Recheck the durable state immediately before playback.
+            async with REMINDER_LOCK:
+                hold_delivery = REMINDER_SLEEP_ACTIVE or record not in REMINDER_PENDING
+            if hold_delivery:
+                await asyncio.sleep(0.1)
+                continue
+
             try:
                 print(
                     f"[NOTIFY] deliver begin id={record.reminder_id} "
@@ -7521,6 +7807,11 @@ async def reminder_dispatch_loop() -> None:
                     await _deliver_reminder_to_device(session, record)
 
                 async with REMINDER_LOCK:
+                    # Never forget a reminder in RAM when the durable ACK
+                    # cannot be committed. A retry might repeat already heard
+                    # audio, but it must not silently lose a reminder.
+                    prior_pending = list(REMINDER_PENDING)
+                    prior_delivered = list(REMINDER_DELIVERED)
                     REMINDER_PENDING[:] = [
                         item for item in REMINDER_PENDING
                         if item.dedup_key != record.dedup_key
@@ -7538,7 +7829,15 @@ async def reminder_dispatch_loop() -> None:
                         item["dedup_key"] for item in REMINDER_DELIVERED
                         if item.get("dedup_key")
                     )
-                    save_reminder_queue()
+                    if not save_reminder_queue():
+                        REMINDER_PENDING[:] = prior_pending
+                        REMINDER_DELIVERED[:] = prior_delivered
+                        REMINDER_DELIVERED_KEYS.clear()
+                        REMINDER_DELIVERED_KEYS.update(
+                            item["dedup_key"] for item in prior_delivered
+                            if item.get("dedup_key")
+                        )
+                        raise RuntimeError("notification delivery state could not be persisted")
 
                 print(
                     f"[NOTIFY] delivered id={record.reminder_id} "
@@ -7572,6 +7871,203 @@ async def reminder_dispatch_loop() -> None:
         except Exception as exc:
             print(f"[NOTIFY-ERROR] dispatch loop: {type(exc).__name__}: {exc}")
             await asyncio.sleep(1.0)
+
+
+def _news_target() -> ClientSession | None:
+    if not NEWS_ENABLED or (REMINDER_SLEEP_ACTIVE and not NEWS_DURING_SLEEP) or _sessions_busy():
+        return None
+    for source in reversed(ACTIVE_SESSIONS):
+        if not (_is_companion_session(source) and source.device_id == HOMEAI_PRIMARY_DEVICE_ID
+                and source.hello_received and source.security.ready_sent
+                and DEVICE_AUTH.should_allow_application(source.security)
+                and _capability_enabled(source, "news_broadcast_v1") and not source.news_id):
+            continue
+        # Follow-up uploads are deliberately delayed until I2S stops. Do not
+        # call is_active(), which could invalidate a latched candidate.
+        if source.followup.armed and time.monotonic() <= source.followup.expires_at + FOLLOWUP_LATCHED_ARRIVAL_GRACE_SEC:
+            continue
+        if _active_ambient(source.device_id) is not None:
+            continue
+        if any((r.morning_target_device_id if r.sleep_deferred else r.source_device_id) in ("", source.device_id)
+               and r.next_attempt_at <= time.time() for r in REMINDER_PENDING):
+            continue
+        sink = _select_audio_sink(source)
+        if _audio_output_mode_for_device(source.device_id) == "network" and sink is source:
+            continue  # never change the user's routing preference for news
+        if not sink.security.ready_sent or not DEVICE_AUTH.should_allow_application(sink.security):
+            continue
+        return source
+    return None
+
+
+class NewsInterrupted(Exception):
+    pass
+
+
+class NewsPlaybackUnconfirmed(Exception):
+    pass
+
+
+def _news_can_continue(source: ClientSession, sink: ClientSession) -> bool:
+    return (NEWS_QUEUE is not None and NEWS_QUEUE.healthy
+            and not source.news_interrupt_event.is_set()
+            and any(s is source for s in ACTIVE_SESSIONS)
+            and any(s is sink for s in ACTIVE_SESSIONS)
+            and (NEWS_DURING_SLEEP or not REMINDER_SLEEP_ACTIVE)
+            and not any(s is not source and s is not sink and
+                        (s.recording or s.processing or s.playback_sequence_active)
+                        for s in ACTIVE_SESSIONS))
+
+
+async def _news_speak(source: ClientSession, sink: ClientSession, text: str) -> None:
+    # No prequeued long utterances. A button stops before the next short phrase;
+    # the existing NetworkSpeaker protocol has no explicit stop acknowledgement.
+    for piece in split_text_low_latency(text, 24, 32):
+        if not _news_can_continue(source, sink):
+            raise NewsInterrupted()
+        synth = asyncio.create_task(voice_edge_tts_piece_pcm(piece, VOICE_EDGE_SETTINGS))
+        interrupt = asyncio.create_task(source.news_interrupt_event.wait())
+        try:
+            done, _ = await asyncio.wait({synth, interrupt}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            if interrupt in done or not _news_can_continue(source, sink):
+                raise NewsInterrupted()
+            if synth not in done:
+                raise RuntimeError("news synthesis timeout")
+            pcm, rate = synth.result()
+        finally:
+            for task in (synth, interrupt):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(synth, interrupt, return_exceptions=True)
+        if not _news_can_continue(source, sink):
+            raise NewsInterrupted()
+        if rate != 24000:
+            raise RuntimeError("news TTS sample rate drift")
+        # Fixed sink, no automatic reconnect/replay or fallback of partial audio.
+        try:
+            await asyncio.wait_for(
+                send_pcm_for_playback(sink, pcm, rate, emit_state=False),
+                timeout=max(35.0, len(pcm) / (rate * 2) + 30.0),
+            )
+        except Exception as exc:
+            # A failed transport may have queued PCM. Close it instead of
+            # blindly retrying on the same possibly contaminated connection.
+            try:
+                await asyncio.wait_for(sink.ws.close(), timeout=5)
+            except Exception:
+                pass
+            raise NewsPlaybackUnconfirmed() from exc
+
+
+async def _deliver_news_batch(source: ClientSession, rows: list[dict]) -> None:
+    assert NEWS_QUEUE is not None
+    batch_id = uuid.uuid4().hex
+    source.news_id = batch_id
+    source.news_ready_event.clear()
+    source.news_interrupt_event.clear()
+    source.news_accepted = False
+    reserved = False
+    current = None
+    try:
+        await asyncio.wait_for(send_json(source.ws, {"type": "news.begin", "id": batch_id}), timeout=3)
+        await asyncio.wait_for(source.news_ready_event.wait(), timeout=3)
+        if not source.news_accepted or source.news_interrupt_event.is_set() or source.recording or source.processing:
+            return
+        if REMINDER_SLEEP_ACTIVE and not NEWS_DURING_SLEEP:
+            return
+        sink = _select_audio_sink(source)
+        if _audio_output_mode_for_device(source.device_id) == "network" and sink is source:
+            return
+        if (not sink.security.ready_sent or not DEVICE_AUTH.should_allow_application(sink.security)
+                or sink.recording or sink.processing or sink.playback_sequence_active):
+            return
+        source.processing = True
+        reserved = True
+        await send_state(source.ws, "speaking")
+        counts = {c: sum(r['category'] == c for r in rows) for c in ('game', 'finance')}
+        counts_text = '和'.join(f"{counts[c]}条{'游戏' if c == 'game' else '财经'}资讯" for c in ('game', 'finance') if counts[c])
+        slots = {r['slot'] for r in rows}
+        hour = rows[0]['slot'][-5:-3] if len(slots) == 1 else ''
+        label = {'09':'早间','12':'午间','16':'下午','22':'晚间'}.get(hour,'')
+        await _news_speak(source, sink, f"{label}资讯更新，本次有{counts_text}。")
+        for category, title in (('game','游戏'), ('finance','财经')):
+            selected = [r for r in rows if r['category'] == category]
+            if not selected:
+                continue
+            await _news_speak(source, sink, f"{title}方面。")
+            for index, row in enumerate(selected, 1):
+                if not _news_can_continue(source, sink):
+                    raise NewsInterrupted()
+                current = row
+                NEWS_QUEUE.transition(row, 'playing')
+                text = f"第{index}条，{row['headline']}。{row['summary']}"
+                await _news_speak(source, sink, text)
+                NEWS_QUEUE.transition(row, 'completed')
+                print(f"[NEWS] completed category={category} item={row['id'][:12]}")
+                current = None
+        await _news_speak(source, sink, "本次新增资讯播报完毕。")
+    except NewsInterrupted:
+        if current is not None:
+            NEWS_QUEUE.transition(current, 'interrupted')
+        # Defer the rest of the batch as well; no immediate competing replay.
+        for row in rows:
+            if row['state'] == 'pending':
+                row['next'] = time.time() + 60
+        NEWS_QUEUE.save()
+        print("[NEWS] interrupted")
+    except NewsPlaybackUnconfirmed:
+        if current is not None:
+            NEWS_QUEUE.transition(current, 'unknown')
+        for row in rows:
+            if row['state'] == 'pending':
+                row['next'] = time.time() + 120
+        NEWS_QUEUE.save()
+        print("[NEWS-WARN] playback unconfirmed; no automatic replay of affected item")
+    except asyncio.CancelledError:
+        # Keep playing state for conservative crash/unknown recovery.
+        raise
+    except Exception as exc:
+        if current is not None and current['state'] == 'playing':
+            NEWS_QUEUE.transition(current, 'failed')
+        else:
+            # Header/handshake failure cannot spin indefinitely.
+            for row in rows:
+                if row['state'] == 'pending':
+                    row['next'] = time.time() + 120
+                    row['attempts'] += 1
+                    row['state'] = 'failed'
+            NEWS_QUEUE.save()
+        print(f"[NEWS-WARN] delivery failed: {type(exc).__name__}")
+    finally:
+        if reserved:
+            source.processing = False
+        try:
+            # Firmware accepts only the matching broadcast ID and resumes PTT
+            # only after the already queued phrase has completed.
+            await asyncio.wait_for(send_json(source.ws, {"type": "news.end", "id": batch_id}), timeout=3)
+        except Exception:
+            # A lost news.end must not leave the terminal latched in news mode.
+            try:
+                await asyncio.wait_for(source.ws.close(), timeout=5)
+            except Exception:
+                pass
+        source.news_id = ""
+
+
+async def news_broadcast_loop() -> None:
+    while True:
+        try:
+            if NEWS_QUEUE is not None and NEWS_CATEGORIES:
+                source = _news_target()
+                rows = NEWS_QUEUE.eligible(NEWS_CATEGORIES)
+                if source is not None and rows:
+                    await _deliver_news_batch(source, rows)
+                    await asyncio.sleep(4)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[NEWS-WARN] dispatch: {type(exc).__name__}")
+        await asyncio.sleep(1)
 
 
 def _is_global_alarm_or_reminder_utterance(transcript: str) -> bool:
@@ -7739,6 +8235,26 @@ async def process_utterance(session: ClientSession) -> None:
             await send_state(session.ws, "idle")
             return
 
+        # Default-on is re-established only by a deliberate primary-companion
+        # wake/button PTT. Never authorize an unsolicited follow-up, a speaker,
+        # Mini, or an unrecognized trigger. In particular, 30s of silence never
+        # turns into an unattended, always-recording microphone.
+        if (
+            NATURAL_DIALOG_DEFAULT_ON
+            and session.device_id == HOMEAI_PRIMARY_DEVICE_ID
+            and session.device_role == "companion"
+            and session.hello_received
+            and not is_followup
+            and session.ptt_trigger in {"wake_word", "button", "button_ptt", "ptt", "manual"}
+            and not session.natural_dialog.is_active()
+        ):
+            session.natural_dialog.start(NATURAL_DIALOG_MAX_SEC)
+            print(
+                f"[NATURAL-DIALOG] auto-start device={session.device_id} "
+                f"trigger={session.ptt_trigger} max_sec={NATURAL_DIALOG_MAX_SEC:.0f} "
+                "(0=unlimited)"
+            )
+
         pcm = bytes(session.audio)
         if len(pcm) < 640:  # < 20 ms
             raise RuntimeError("recording too short")
@@ -7797,17 +8313,30 @@ async def process_utterance(session: ClientSession) -> None:
             session.followup_candidate_authorized = False
             session.processing = False
             await send_state(session.ws, "idle")
+            if is_followup and session.natural_dialog.is_active():
+                await _rearm_natural_dialog_candidate(session, "empty_asr")
             return
         if not transcript:
             session.followup_candidate_authorized = False
             session.processing = False
             await send_state(session.ws, "idle")
+            if is_followup and session.natural_dialog.is_active():
+                await _rearm_natural_dialog_candidate(session, "empty_transcript")
             return
         _best_effort_write_text(HOMEAI_DEBUG_DIR / "latest_transcript.txt", transcript + "\n")
 
         await send_json(session.ws, {"type": "asr.result", "text": transcript})
 
         quick_action: str | None = None
+        dialog_active = session.natural_dialog.is_active()
+        sleep_intent = sleep_voice_intent(transcript)
+        if (
+            sleep_intent is None
+            and sleep_intent_might_be_command(transcript)
+            and (not is_followup or natural_dialog_voice_quality(transcript, level["snr_db"]))
+        ):
+            sleep_intent = await _judge_sleep_briefing_intent(transcript)
+        dialog_intent = natural_dialog_intent(transcript, active=dialog_active) if session.device_id == HOMEAI_PRIMARY_DEVICE_ID else None
         if is_followup:
             quick_action = followup_quick_action(
                 transcript,
@@ -7817,7 +8346,33 @@ async def process_utterance(session: ClientSession) -> None:
                 recent_turns=session.followup.context_payload(),
             )
             judge_started = time.perf_counter()
-            if quick_action is not None:
+            if sleep_intent is not None:
+                if not natural_dialog_voice_quality(transcript, level["snr_db"]):
+                    decision, reason = "ignore", "sleep_command_low_quality_audio"
+                else:
+                    decision, reason = "continue", f"local_sleep_command:{sleep_intent}"
+            elif dialog_intent in {"start", "stop"}:
+                decision, reason = "continue", f"natural_dialog_command:{dialog_intent}"
+            elif dialog_active:
+                if not natural_dialog_voice_quality(transcript, level["snr_db"]):
+                    decision, reason = "ignore", "natural_dialog_low_quality"
+                elif not NATURAL_DIALOG_CONTEXT_GATE:
+                    # Temporary rollback to R3.1d; not the recommended setting.
+                    decision, reason = "continue", "natural_dialog_opt_in"
+                    print(f"[NATURAL-DIALOG] context_gate=off device={session.device_id}")
+                elif quick_action in {"repeat", "correction"} or (
+                    quick_action == "continue"
+                    and natural_dialog_explicit_continuation(transcript)
+                ):
+                    # Truly explicit controls may remain 0ms. Generic questions
+                    # and ambiguous pronouns must be judged against last turns.
+                    decision, reason = "continue", f"natural_dialog_explicit:{quick_action}"
+                    print(f"[NATURAL-DIALOG] explicit_fast action={quick_action} device={session.device_id}")
+                else:
+                    decision, reason = await _judge_followup_context(session, transcript)
+                if decision == "continue":
+                    session.natural_dialog.accepted_turn()
+            elif quick_action is not None:
                 decision, reason = "continue", f"local_quick:{quick_action}"
                 print(
                     f"[FOLLOWUP-FAST] action={quick_action} "
@@ -7831,10 +8386,29 @@ async def process_utterance(session: ClientSession) -> None:
                 f"elapsed={judge_ms}ms text={transcript!r}"
             )
             if decision != "continue":
-                session.followup.reset_chain("judge_ignore")
+                # A semantic rejection is final, but a transport timeout is
+                # not evidence that the user spoke off-topic. Keep the old
+                # conversation untouched and offer ONE fresh full listening
+                # window with a NEW one-shot token so the user can retry.
+                retry_timeout = _followup_judge_is_timeout(reason)
+                retry_natural_dialog = dialog_active and not retry_timeout
+                if not retry_timeout and not retry_natural_dialog:
+                    session.followup.reset_chain("judge_ignore")
                 session.followup_candidate_authorized = False
                 session.processing = False
                 await send_state(session.ws, "idle")
+                if retry_natural_dialog:
+                    # An off-topic bystander must not enter OpenClaw or erase
+                    # the existing user context. Offer at most two *silent*
+                    # re-listening chances; background TV cannot keep the mic
+                    # alive indefinitely. A valid turn resets the strike count.
+                    await _rearm_natural_dialog_candidate(session, reason)
+                elif retry_timeout:
+                    rearmed = await _arm_followup_timeout_retry(session, reason)
+                    if not rearmed:
+                        session.followup.reset_chain("judge_timeout_retry_exhausted")
+                        session.natural_dialog.stop("judge_timeout_retry_exhausted")
+                        print(f"[FOLLOWUP-REARM] exhausted device={session.device_id}")
                 return
             followup_validated = True
 
@@ -7858,7 +8432,22 @@ async def process_utterance(session: ClientSession) -> None:
         agent_started = time.perf_counter()
         answer = None
         local_command = ""
-        if ambient_intent is not None:
+        if sleep_intent is not None:
+            answer = await _apply_sleep_briefing_voice_command(sleep_intent, session.device_id)
+            local_command = "sleep-briefing"
+            if sleep_intent == "sleep":
+                session.natural_dialog.stop("user_sleep")
+        elif dialog_intent == "start":
+            session.natural_dialog.start(NATURAL_DIALOG_MAX_SEC)
+            answer = "好的，连续对话已经开启。接下来可以直接和我聊，想结束时说退出连续对话模式就行。"
+            local_command = "natural-dialog"
+            print(f"[NATURAL-DIALOG] start device={session.device_id} max_sec={NATURAL_DIALOG_MAX_SEC:.0f} (0=unlimited)")
+        elif dialog_intent == "stop":
+            session.natural_dialog.stop("user_stop")
+            answer = "好的，连续对话已经结束。"
+            local_command = "natural-dialog"
+            print(f"[NATURAL-DIALOG] stop device={session.device_id} reason=user_stop")
+        elif ambient_intent is not None:
             answer, pending_ambient = _ambient_reply_for_intent(
                 ambient_intent, suspended_ambient
             )
@@ -7902,7 +8491,7 @@ async def process_utterance(session: ClientSession) -> None:
                 answer, stream_sink, stream_pcm, stream_rate, stream_stats = (
                     await openclaw_stream_and_speak(session, transcript, session.context)
                 )
-                print("[STAGE] OpenClaw stream and Vivian playback complete")
+                print(f"[STAGE] OpenClaw stream and {VOICE_EDGE_SETTINGS.voice} playback complete")
             else:
                 answer = await openclaw_chat(
                     transcript,
@@ -7917,6 +8506,10 @@ async def process_utterance(session: ClientSession) -> None:
             print(f"[GLASS2-VOICE] handled locally transcript={transcript!r}")
         elif local_command == "ambient":
             print(f"[AMBIENT-VOICE] handled locally transcript={transcript!r}")
+        elif local_command == "natural-dialog":
+            print(f"[NATURAL-DIALOG] local command={dialog_intent} device={session.device_id}")
+        elif local_command == "sleep-briefing":
+            print(f"[SLEEP-VOICE] command={sleep_intent} device={session.device_id}")
         elif local_command == "repeat-cached":
             print(f"[VOICE-REPLAY] played-from-cache without OpenClaw or TTS")
         else:
@@ -7935,7 +8528,7 @@ async def process_utterance(session: ClientSession) -> None:
         # its Dock Speaker. Only KitchenTerminal's own Q&A path writes Kitchen
         # audio events. A word such as “厨房” can never reroute a companion TTS.
         if OPENCLAW_VOICE_INCREMENTAL and local_command == "":
-            print("[STAGE] Incremental Vivian completed while OpenClaw streamed")
+            print(f"[STAGE] Incremental {VOICE_EDGE_SETTINGS.voice} completed while OpenClaw streamed")
         else:
             print(f"[STAGE] Local TTS begin provider={TTS_PROVIDER} target=routed-sink native=24k")
         tts_started = time.perf_counter()
@@ -8001,29 +8594,51 @@ async def process_utterance(session: ClientSession) -> None:
         # no-wake continuation window. Keep the short history in Gateway
         # memory; the real OpenClaw conversation remains the existing stable
         # per-device session.
-        session.followup.record_turn(transcript, answer)
+        if dialog_intent == "stop":
+            session.followup.reset_chain("natural_dialog_user_stop")
+        elif sleep_intent == "sleep":
+            session.followup.reset_chain("user_sleep")
+        else:
+            session.followup.record_turn(transcript, answer)
         # Continuous ambient audio can be heard by Mini's microphone and is a
         # poor VAD source for no-wake follow-up. While ambient is active, keep
         # explicit A-button PTT but do not arm the automatic continuation gate.
-        if _active_ambient(session.device_id) is not None:
+        if dialog_intent == "stop":
+            print(f"[NATURAL-DIALOG] session closed; no follow-up armed device={session.device_id}")
+        elif sleep_intent == "sleep":
+            print(f"[SLEEP] no follow-up armed device={session.device_id}")
+        elif _active_ambient(session.device_id) is not None:
+            session.natural_dialog.stop("ambient_playing")
             session.followup.reset_chain("ambient_playing")
             print(f"[FOLLOWUP] not armed while ambient plays device={session.device_id}")
         else:
             if FOLLOWUP_AUDIO_FENCE_SEC > 0:
                 await asyncio.sleep(FOLLOWUP_AUDIO_FENCE_SEC)
-            arm_id = session.followup.arm(FOLLOWUP_TIMEOUT_SEC)
+            followup_window = (
+                NATURAL_DIALOG_LISTEN_SEC if session.natural_dialog.is_active()
+                else FOLLOWUP_TIMEOUT_SEC
+            )
+            arm_id = session.followup.arm(followup_window)
             if session.followup.is_active():
                 await send_json(session.ws, {
                     "type": "followup.arm",
-                    "timeout_ms": int(FOLLOWUP_TIMEOUT_SEC * 1000),
+                    "timeout_ms": int(followup_window * 1000),
                     "arm_id": arm_id,
                 })
                 print(
                     f"[FOLLOWUP] armed device={session.device_id} "
-                    f"timeout={FOLLOWUP_TIMEOUT_SEC:.1f}s "
+                    f"timeout={followup_window:.1f}s "
                     f"arm_id={arm_id} "
                     f"turns={len(session.followup.turns)}"
                 )
+                if session.natural_dialog.is_active():
+                    print(
+                        f"[NATURAL-DIALOG] armed device={session.device_id} "
+                        f"window={followup_window:.1f}s "
+                        f"remaining_max={max(0, session.natural_dialog.max_duration_sec - (time.monotonic() - session.natural_dialog.started_at)):.0f}s"
+                        if session.natural_dialog.max_duration_sec > 0 else
+                        f"[NATURAL-DIALOG] armed device={session.device_id} window={followup_window:.1f}s remaining_max=unlimited"
+                    )
 
         session.followup_candidate_authorized = False
         session.processing = False
@@ -8516,7 +9131,7 @@ def _kitchen_set_prep_task(menu: dict[str, Any], task_id: str, done: bool) -> di
     return _kitchen_prep_payload(menu)
 
 
-def _kitchen_idle_payload(message: str = "等待逐光发送菜单") -> dict[str, Any]:
+def _kitchen_idle_payload(message: str = "等待逐光发送菜单", *, menu_error: str = "") -> dict[str, Any]:
     menu = KITCHEN_CURRENT_MENU if KITCHEN_CURRENT_MENU and str(KITCHEN_CURRENT_MENU.get("date") or "") == _kitchen_today() else None
     preview = _kitchen_menu_payload(menu) if menu else {}
     return {
@@ -8525,6 +9140,7 @@ def _kitchen_idle_payload(message: str = "等待逐光发送菜单") -> dict[str
         "title": "小K",
         "message": message,
         "can_pull_today": True,
+        "menu_error": menu_error,
         "items": preview.get("items") or [],
         "servings": menu.get("servings") if menu else None,
         "estimated_minutes": menu.get("estimated_minutes") if menu else None,
@@ -9565,7 +10181,7 @@ body[data-k-page="dashboard"] .content{overflow:hidden!important;padding:0!impor
     var welcome=el('section','mock-welcome');
     var wcopy=el('div','mock-welcome-copy');wcopy.appendChild(el('div','mock-greeting',names.length?'晚饭准备好了吗？':'晚上好！'));wcopy.appendChild(el('div','mock-greeting-sub',names.length?'今天的菜单已经在这里，随时可以开始。':'今天的菜单还没定，先从选菜开始吧。'));
     var primary=el('button','mock-big-primary',names.length?'开工烧饭  →':'🍴 获取今日菜谱  →');primary.type='button';primary.onclick=function(){action(names.length?'dashboard':'home');};wcopy.appendChild(primary);
-    if(!names.length)wcopy.appendChild(el('div','mock-primary-note','让小K为你准备一份合适的菜单'));
+    if(!names.length)wcopy.appendChild(el('div','mock-primary-note',v.menu_error?('今日菜谱读取失败：'+v.menu_error):'让小K为你准备一份合适的菜单'));
     welcome.appendChild(wcopy);
     dash.appendChild(welcome);
 
@@ -10113,6 +10729,7 @@ async def gateway_http_request(connection: Any, request: Any) -> Response | None
             "aux_connections": max(0, len(KITCHEN_CONNECTIONS) - len(KITCHEN_SESSIONS)),
             "current_view": str(KITCHEN_CURRENT_VIEW.get("type") or ""),
             "menu_dir": str(KITCHEN_MENU_DIR),
+            "today_menu": _kitchen_today_diagnostic(),
             "private_recipe_dir": str(KITCHEN_PRIVATE_RECIPE_DIR),
             "state": KITCHEN_CURRENT_STATE,
             "timers": _kitchen_timer_snapshot(),
@@ -10149,6 +10766,40 @@ async def kitchen_broadcast(payload: dict[str, Any]) -> int:
 
 def _kitchen_today() -> str:
     return datetime.now().astimezone().date().isoformat()
+
+
+def _kitchen_today_diagnostic() -> dict[str, Any]:
+    """Read-only diagnostic for the active Obsidian Today Menu source.
+
+    Called by /kitchen/health on demand, not by the one-second UI polling.
+    Never creates/replaces a menu or mutates any saved kitchen state.
+    """
+    date_text = _kitchen_today()
+    path = KITCHEN_MENU_DIR / f"{date_text}.md"
+    info: dict[str, Any] = {
+        "date": date_text,
+        "path": str(path),
+        "status": "missing",
+        "dishes": 0,
+        "error": "",
+    }
+    try:
+        # stat() distinguishes a genuinely missing file from macOS/iCloud
+        # permission problems that Path.exists()/is_file() may silently hide.
+        try:
+            path.stat()
+        except FileNotFoundError:
+            info["error"] = "今天的 Markdown 菜谱文件不存在；请确认 Obsidian 实际保存目录和文件日期。"
+            return info
+        menu = load_kitchen_menu(KITCHEN_MENU_DIR, date_text)
+        info["dishes"] = len(menu.get("items") or [])
+        info["status"] = "ok" if info["dishes"] else "empty"
+        if not info["dishes"]:
+            info["error"] = "今天的 Markdown 文件可以读取，但没有菜品。"
+    except (KitchenMenuError, OSError, UnicodeError, ValueError) as exc:
+        info["status"] = "error"
+        info["error"] = f"{type(exc).__name__}: {exc}"
+    return info
 
 
 def _kitchen_extra_state() -> dict[str, Any]:
@@ -11366,13 +12017,24 @@ async def _kitchen_show_home() -> int:
     # Home's “获取今日菜谱” is a refresh, not a navigation action. Reload the
     # authoritative Obsidian day file and remain on Home so the CTA can switch
     # in-place to “开工烧饭” as soon as today's menu exists.
+    # Never silently swallow the parsing/file error: this made a broken Today
+    # Menu look exactly like an intentionally empty day in the Kitchen UI.
+    menu_error = ""
     try:
         menu = _kitchen_load()
-    except KitchenMenuError:
+        if not menu.get("items"):
+            menu_error = f"已读取 {_kitchen_today()}.md，但文件里没有可用菜品。"
+    except (KitchenMenuError, OSError, UnicodeError, ValueError) as exc:
         KITCHEN_CURRENT_MENU = None
         menu = None
+        file_name = f"{_kitchen_today()}.md"
+        if str(exc).startswith("menu file not found:"):
+            menu_error = f"未找到 {file_name}，请检查 Obsidian 晚餐推荐目录，或先从下方选择菜品。"
+        else:
+            menu_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        print(f"[KITCHEN-TODAY-WARN] home refresh failed date={_kitchen_today()} path={KITCHEN_MENU_DIR / file_name} error={type(exc).__name__}: {exc}")
     KITCHEN_CURRENT_STATE = {"screen": "idle", "date": str((menu or {}).get("date") or ""), "dish": "", "step": 0}
-    return await kitchen_broadcast(_kitchen_idle_payload("今天想做点什么？"))
+    return await kitchen_broadcast(_kitchen_idle_payload("今天想做点什么？", menu_error=menu_error))
 
 
 async def _kitchen_show_picker() -> int:
@@ -12039,7 +12701,14 @@ async def _process_kitchen_qa(session: KitchenSession) -> None:
         await _kitchen_qa_notify(session, {"type": "kitchen.qa.transcript", "text": transcript, "qa": state})
 
         agent_started = time.perf_counter()
-        answer = await _apply_kitchen_voice_command(session, transcript)
+        kitchen_sleep_intent = sleep_voice_intent(transcript)
+        if kitchen_sleep_intent is None and sleep_intent_might_be_command(transcript):
+            kitchen_sleep_intent = await _judge_sleep_briefing_intent(transcript)
+        answer = (
+            await _apply_sleep_briefing_voice_command(kitchen_sleep_intent, KITCHEN_DEVICE_ID)
+            if kitchen_sleep_intent is not None else
+            await _apply_kitchen_voice_command(session, transcript)
+        )
         route = "local-control" if answer is not None else "openclaw"
         if answer is None:
             print(f"[KITCHEN-QA] OpenClaw begin id={request_id} model={OPENCLAW_MODEL}")
@@ -12833,6 +13502,15 @@ async def handle_connection(ws) -> None:
                 session.wake_probe_audio.clear()
                 _vlog(f"[WAKE-PROBE] abort device={session.device_id}")
 
+            elif kind in {"news.ready", "news.reject", "news.interrupt"}:
+                if (session.device_id == HOMEAI_PRIMARY_DEVICE_ID
+                    and session.news_id and msg.get("id") == session.news_id):
+                    if kind == "news.interrupt":
+                        session.news_interrupt_event.set()
+                    else:
+                        session.news_accepted = kind == "news.ready"
+                        session.news_ready_event.set()
+
             elif kind == "ptt.start":
                 if _is_speaker_session(session):
                     await send_json(ws, {
@@ -12842,6 +13520,10 @@ async def handle_connection(ws) -> None:
                     continue
                 if session.processing:
                     continue
+                if session.news_id:
+                    # An already-started PTT wins over an unconfirmed broadcast.
+                    session.news_interrupt_event.set()
+                    session.news_ready_event.set()
 
                 incoming_trigger = str(msg.get("trigger") or "unknown")
                 if incoming_trigger == "follow_up":
@@ -12878,6 +13560,13 @@ async def handle_connection(ws) -> None:
                 else:
                     # An explicit wake/button turn is a deliberate fresh entry.
                     # It must never inherit a stale no-wake gate.
+                    # A fresh wake after the device's listening window has
+                    # ended resets long dialogue.  A deliberate wake *during*
+                    # an active window stays in the user's opted-in dialogue,
+                    # including a spoken request to exit it explicitly.
+                    has_active_window = session.followup.is_active()
+                    if session.natural_dialog.active and not has_active_window:
+                        session.natural_dialog.stop("fresh_wake_after_idle")
                     session.followup.reset_chain("explicit_ptt")
                     session.followup_candidate_authorized = False
 
@@ -12962,6 +13651,8 @@ async def handle_connection(ws) -> None:
         reason = getattr(exc, "reason", "")
         print(f"[WS] client connection closed code={code} reason={reason!r}")
     finally:
+        session.news_interrupt_event.set()
+        session.news_ready_event.set()
         if session.playback_sequence_active:
             # Wake any send_pcm_for_playback waiter immediately. Without this,
             # a dead speaker socket can sit until the playback timeout expires.
@@ -13074,6 +13765,13 @@ async def preflight(*, require_openclaw: bool = True) -> int:
         )
     print(f"[CFG] primary session user={OPENCLAW_USER}")
     print(
+        f"[CFG] natural_dialog={'default-on' if NATURAL_DIALOG_DEFAULT_ON else 'voice-opt-in'} "
+        f"device={HOMEAI_PRIMARY_DEVICE_ID} listen={NATURAL_DIALOG_LISTEN_SEC:.1f}s "
+        f"max={NATURAL_DIALOG_MAX_SEC:.0f}s (0=unlimited) "
+        f"judge={'context_gate' if NATURAL_DIALOG_CONTEXT_GATE else 'quality_only_rollback'} "
+        f"gate={'on' if NATURAL_DIALOG_CONTEXT_GATE else 'off'}"
+    )
+    print(
         f"[CFG] followup timeout={FOLLOWUP_TIMEOUT_SEC:.1f}s "
         f"fence={FOLLOWUP_AUDIO_FENCE_SEC:.1f}s "
         f"judge_timeout={FOLLOWUP_JUDGE_TIMEOUT_SEC:.1f}s "
@@ -13117,8 +13815,8 @@ async def preflight(*, require_openclaw: bool = True) -> int:
         f"refresh={GOLD_REFRESH_SEC}s 429_backoff={GOLD_RATE_LIMIT_BACKOFF_SEC}s"
     )
     print(
-        "[CFG] screen_protection=01:05-09:00 "
-        f"timezone={INFO_SCHEDULE_TIMEZONE}"
+        "[CFG] screen_sleep=voice_controlled_persistent "
+        "auto_sleep=off auto_wake=off"
     )
     print(f"[CFG] gold_quote_url={GOLD_QUOTE_URL}")
     notification_targets = _notification_listener_targets()
@@ -13136,6 +13834,7 @@ async def preflight(*, require_openclaw: bool = True) -> int:
             f"user={openclaw_user} session={session_key}"
         )
     print(f"[CFG] notification_queue={REMINDER_QUEUE_FILE}")
+    print("[CFG] sleep_briefing=voice-controlled persistent notification hold/replay")
     print(f"[CFG] notification_state={NOTIFICATION_STATE_FILE}")
 
     if MODE != "full":
@@ -13220,6 +13919,7 @@ async def preflight(*, require_openclaw: bool = True) -> int:
 async def main() -> None:
     global REMINDER_LOCK
     global OPENCLAW_TRANSPORT_MANAGER
+    global GAME_DAILY_ARCHIVE, NEWS_QUEUE
 
     _acquire_gateway_process_lock()
 
@@ -13242,6 +13942,20 @@ async def main() -> None:
     load_kitchen_shopping_state()
     load_info_skill_cache()
     load_gold_quote_cache()
+    if NEWS_ENABLED:
+        try:
+            NEWS_QUEUE = NewsQueue(HOMEAI_DATA_DIR / "news_broadcast_state.json")
+            # Seed existing cache without announcing it, including first install.
+            NEWS_QUEUE.ingest(FEED_ITEMS, [], [], "startup", NEWS_CATEGORIES)
+            print(f"[NEWS] enabled categories={','.join(sorted(NEWS_CATEGORIES))} during_sleep={NEWS_DURING_SLEEP} pending={len(NEWS_QUEUE.eligible(NEWS_CATEGORIES))}")
+        except Exception as exc:
+            NEWS_QUEUE = None
+            print(f"[NEWS-WARN] disabled: state initialization failed {type(exc).__name__}")
+    if os.getenv("HOMEAI_GAME_DAILY_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
+        vault = Path(os.getenv("HOMEAI_GAME_DAILY_VAULT", str(Path.home() / "Library/Mobile Documents/iCloud~md~obsidian/Documents/自媒体工作流"))).expanduser()
+        GAME_DAILY_ARCHIVE = GameDailyArchive(HOMEAI_DATA_DIR, vault)
+        print(f"[GAME-DAILY] enabled vault={vault} local={GAME_DAILY_ARCHIVE.root}")
+        _capture_game_daily_archive()
 
     OPENCLAW_TRANSPORT_MANAGER = OpenClawTransportManager(_openclaw_transport_config())
     transport_task = asyncio.create_task(OPENCLAW_TRANSPORT_MANAGER.run())
@@ -13291,7 +14005,7 @@ async def main() -> None:
     DEVICE_AUTH.mark_gateway_start()
 
     if MODE == "full":
-        print("[MODE] full: Voice Edge SenseVoice -> OpenClaw -> Qwen3-TTS Vivian 24k")
+        print(f"[MODE] full: Voice Edge SenseVoice -> OpenClaw -> {VOICE_EDGE_SETTINGS.voice} 24k")
         print("[SPEECH] strict-local: cloud speech fallback disabled")
     else:
         print("[MODE] loopback: Mic -> Gateway -> StickS3 speaker")
@@ -13311,18 +14025,19 @@ async def main() -> None:
         process_request=gateway_http_request,
     ):
         info_task = asyncio.create_task(info_skill_poll_loop())
+        game_daily_task = asyncio.create_task(game_daily_archive_loop())
         gold_task = asyncio.create_task(gold_quote_loop())
-        display_task = asyncio.create_task(display_schedule_loop())
         display_reconcile_task = asyncio.create_task(display_reconcile_loop())
         reminder_task = asyncio.create_task(reminder_dispatch_loop())
+        news_task = asyncio.create_task(news_broadcast_loop())
         kitchen_timer_task = asyncio.create_task(kitchen_timer_loop())
         notification_listener_task = asyncio.create_task(openclaw_voice_session_listener_loop())
         try:
             await asyncio.Future()
         finally:
             service_tasks = [
-                info_task, gold_task, display_task, display_reconcile_task,
-                reminder_task, kitchen_timer_task, notification_listener_task,
+                info_task, game_daily_task, gold_task, display_reconcile_task,
+                reminder_task, news_task, kitchen_timer_task, notification_listener_task,
             ]
             for task in service_tasks:
                 task.cancel()

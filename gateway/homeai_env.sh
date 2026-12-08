@@ -107,12 +107,14 @@ homeai_require_local_speech_profile() {
   local cfg="$HOMEAI_CONFIG_FILE"
   [ -f "$cfg" ] || return 0
 
-  local asr tts asr_fallback tts_fallback rate
+  local asr tts asr_fallback tts_fallback rate voice
   asr="$(homeai_config_get ASR_PROVIDER)"
   tts="$(homeai_config_get TTS_PROVIDER)"
   asr_fallback="$(homeai_config_get ASR_FALLBACK)"
   tts_fallback="$(homeai_config_get TTS_FALLBACK)"
   rate="$(homeai_config_get VOICE_EDGE_OUTPUT_SAMPLE_RATE)"
+  voice="$(homeai_config_get VOICE_EDGE_VOICE)"
+  voice="${voice:-vivian}"
 
   if [ "$asr" != "voice_edge" ] || [ "$tts" != "voice_edge" ] || \
      [ "${asr_fallback:-none}" != "none" ] || [ "${tts_fallback:-none}" != "none" ] || \
@@ -126,5 +128,9 @@ homeai_require_local_speech_profile() {
     echo "Run: bash tools/configure_voice_edge.sh enable --remote-token-file <Air token path>"
     return 1
   fi
-  echo "[CONFIG-GUARD] local Voice Edge speech profile confirmed: SenseVoice + Vivian 24k"
+  case "$voice" in
+    vivian|yue) ;;
+    *) echo "[FAIL] VOICE_EDGE_VOICE must be vivian or yue"; return 1 ;;
+  esac
+  echo "[CONFIG-GUARD] local Voice Edge speech profile confirmed: SenseVoice + $voice 24k"
 }

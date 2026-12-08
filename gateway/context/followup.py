@@ -30,6 +30,7 @@ class FollowUpState:
     arm_id: str = ""
     last_reason: str = "boot"
     max_turns: int = 4
+    timeout_retry_used: bool = False
 
     def reset_chain(self, reason: str = "reset") -> None:
         self.turns.clear()
@@ -37,6 +38,7 @@ class FollowUpState:
         self.expires_at = 0.0
         self.arm_started_at = 0.0
         self.arm_id = ""
+        self.timeout_retry_used = False
         self.last_reason = reason
 
     def close_window(self, reason: str = "closed") -> None:
@@ -52,6 +54,8 @@ class FollowUpState:
         if not user_text or not assistant_text:
             return
         self.turns.append(FollowUpTurn(user=user_text, assistant=assistant_text))
+        # A completed user/assistant turn begins a new recovery budget.
+        self.timeout_retry_used = False
         if len(self.turns) > max(1, int(self.max_turns)):
             del self.turns[: len(self.turns) - int(self.max_turns)]
 
@@ -71,6 +75,21 @@ class FollowUpState:
         self.arm_id = token if self.armed else ""
         self.last_reason = "armed" if self.armed else "arm_skipped"
         return self.arm_id
+
+    def rearm_after_judge_timeout(self, timeout_sec: float) -> str:
+        """Allow ONE new no-wake window after a transient Judge timeout.
+
+        A failed decision never enters the primary conversation; a fresh arm
+        token is required so the old one cannot be replayed. On a second
+        timeout the window stays closed, avoiding an indefinite listen loop.
+        """
+        if self.timeout_retry_used or not self.turns or self.armed:
+            return ""
+        self.timeout_retry_used = True
+        token = self.arm(timeout_sec)
+        if token:
+            self.last_reason = "judge_timeout_retry"
+        return token
 
     def authorize_latched_candidate(
         self,
@@ -151,6 +170,34 @@ def followup_quick_action(
     if not has_context or estimated_snr_db < 6.0:
         return None
     compact = _compact_voice_command(transcript)
+    # A narrow explicit correction can bypass the separate Judge only when
+    # the mistaken expression is grounded in the LAST turn. Otherwise the
+    # semantic Judge remains authoritative; this is not a topic whitelist.
+    if estimated_snr_db >= 12.0 and recent_turns and len(compact) <= 100:
+        correction = re.fullmatch(
+            r"(?:我(?:刚才|之前)?(?:说|问|指)的?(?:是)?|刚才我(?:说|问)的?(?:是)?|我想说的是)"
+            r"(?P<intended>[^，,。！？?!]{2,32})[，,]\s*(?:而)?不是"
+            r"(?P<mistaken>[^，,。！？?!]{2,32})"
+            r"(?:[。！？?!，,](?P<tail>.*))?",
+            str(transcript or "").strip(),
+        )
+        if correction:
+            intended = _compact_voice_command(correction.group("intended"))
+            mistaken = _compact_voice_command(correction.group("mistaken"))
+            tail = _compact_voice_command(correction.group("tail") or "")
+            simple_restate = not tail or bool(re.fullmatch(
+                r"(?:请|麻烦|帮我|你)?(?:重新|再|按这个)(?:说|讲|回答)"
+                r"(?:一遍|一下|一次|吧)?", tail,
+            ))
+            last_turn = recent_turns[-1]
+            last_context = _compact_voice_command(
+                str(last_turn.get("user") or "") + " " +
+                str(last_turn.get("assistant") or "")
+            )
+            if (simple_restate and intended != mistaken and
+                    len(mistaken) >= 2 and mistaken in last_context):
+                return "correction"
+
     if has_replay_audio and compact in {
         "再说一次", "再说一遍", "再讲一遍", "重复一遍", "重复一下", "再重复一次",
         "重新说一遍", "重新讲一遍", "没听清再说一遍", "没听清再说一次",
@@ -205,16 +252,48 @@ def build_followup_judge_prompt(
     turns: list[dict[str, str]],
     candidate: str,
 ) -> str:
+    # A focused context reduces Judge latency without replacing the LLM's
+    # semantic judgment with brittle topic keywords. Preserve both ends of
+    # long tool-heavy responses for references and corrections.
+    def compact_context(text: str, limit: int) -> str:
+        text = str(text or "").strip()
+        if len(text) <= limit:
+            return text
+        head = limit // 2
+        return text[:head] + " … " + text[-(limit - head):]
+
     compact_turns = []
-    for item in turns[-4:]:
-        user = str(item.get("user") or "").strip()
-        assistant = str(item.get("assistant") or "").strip()
+    for item in turns[-3:]:
+        user = compact_context(item.get("user"), 240)
+        assistant = compact_context(item.get("assistant"), 680)
         if user and assistant:
             compact_turns.append({"user": user, "assistant": assistant})
 
     context_json = json.dumps(compact_turns, ensure_ascii=False, separators=(",", ":"))
     candidate_json = json.dumps(str(candidate or "").strip(), ensure_ascii=False)
-    return f"""你是 HomeAIAgent A5.0 Follow-up Context Judge。\n\n任务：判断“候选语音”是否是当前会话上下文的自然延续。\n\n硬规则：\n1. 只允许语义上依赖、追问、补充、修正、指代或继续执行当前上下文的内容。\n2. 任何新主题、旁人说话、电视/环境语音、无法确定指向、纯闲聊插入，全部 ignore。\n3. 不要因为候选语音本身是一个合理问题就 continue。它必须和当前上下文存在明确逻辑关系。\n4. 有歧义时选择 ignore。\n5. 不回答候选语音本身，不调用工具，不扩展任务。\n\n当前会话最近轮次：\n{context_json}\n\n候选语音：\n{candidate_json}\n\n只输出一行 JSON，不要 Markdown：\n{{\"decision\":\"continue\"|\"ignore\",\"reason\":\"简短原因\"}}\n"""
+    return f"""你是 HomeAIAgent Follow-up Context Judge，负责判断一段免唤醒候选语音是否值得继续当前对话。
+
+目标：保持自然、适度宽松的多轮交流，只拦截明显脱离上下文的语音。候选语音发生在上一轮回答后的短暂追问窗口内，不要求重复唤醒词。
+
+判断原则（理解语义，不使用固定关键词或严格的字面匹配）：
+1. 如果候选语音能够自然承接最近的提问、回答或正在进行的任务，就 continue。允许省略主语、代词指代、简短追问、补充条件、表示赞同/反对、纠正，以及围绕同一件事转向相邻角度；不必每句都直接引用上一轮的词。
+2. 自然延伸也算继续：例如聊完金价后问是否适合买入；聊完游戏推荐后问有没有适合女生玩的；聊完菜谱后问食材能否替换。它们不必与上一句严格同题，但应存在能解释清楚的具体对话联系。
+3. 如果上一轮助手提出选择或确认问题，用户针对该问题的简短回答也 continue。对没有提问背景的“嗯”“好”等纯背景应声，不能仅凭声音存在就 continue。
+4. 如果候选语音明显是独立的新话题、旁人闲聊、电视台词、与当前任务无关的陈述/指令，或者完全找不到可解释的关联，就 ignore。不能因为同一宽泛领域、几个重复词或句子本身是个合理问题而自动放行。
+5. 对边界情况不要过分苛刻：只要能说明具体、合理的承接关系，且没有明显无关证据，优先 continue；如果只能牵强附会、完全缺少联系，选择 ignore。文本无法可靠识别说话人，不要假装能辨认声纹。
+6. 只做判定，不回答候选语音，不调用工具，不改动已有会话。
+
+最近对话（按时间先后排列，最后一条最接近当前）：
+{context_json}
+
+候选语音：
+{candidate_json}
+
+只输出一行合法 JSON，不要 Markdown。两种输出格式示例：
+{{"decision":"continue","reason":"与上轮回答中的价格判断自然相关"}}
+或者
+{{"decision":"ignore","reason":"独立闲聊，与当前话题无关"}}
+"""
 
 
 def parse_followup_decision(raw: Any) -> tuple[str, str]:

@@ -16,6 +16,10 @@
 #define HOMEAI_WAKEWORD_ENABLE 0
 #endif
 
+#ifndef HOMEAI_KEYWORD_WAKE_ENABLE
+#define HOMEAI_KEYWORD_WAKE_ENABLE 1
+#endif
+
 #if HOMEAI_WAKEWORD_ENABLE
   #include <ESP_SR_M5Unified.h>
   #include "wake_ack_voice_pcm.h"
@@ -531,6 +535,8 @@ static int8_t ttsCurrentSlot = -1;
 static int8_t ttsNextSlot = -1;
 static size_t ttsLastQueueDepth = 0;
 static bool ttsSequenceActive = false;
+static String newsBroadcastId;
+static bool newsButtonPending = false;
 static constexpr uint8_t kTtsSpeakerChannel = 0;
 
 // Read a very small trailing window from the PCM buffer that M5Unified is
@@ -2373,6 +2379,9 @@ static void sendJsonEvent(
     doc["device_name"] = deviceConfig.deviceName.c_str();
     JsonObject capabilities = doc["capabilities"].to<JsonObject>();
     capabilities["device_auth"] = HOMEAI_AUTH_PROTOCOL;
+#if COMPANION_AUDIO_ENABLE
+    capabilities["news_broadcast_v1"] = true;
+#endif
   }
   if (trigger && trigger[0] != '\0') {
     doc["trigger"] = trigger;
@@ -2404,6 +2413,18 @@ static void sendJsonEvent(
   serializeJson(doc, payload);
   webSocket.sendTXT(payload);
 }
+
+#if COMPANION_AUDIO_ENABLE
+static void sendNewsEvent(const char* type, const String& id) {
+  if (!gatewayConnected || id.isEmpty()) return;
+  JsonDocument doc;
+  doc["type"] = type;
+  doc["id"] = id;
+  String payload;
+  serializeJson(doc, payload);
+  webSocket.sendTXT(payload);
+}
+#endif
 
 static void sendDisplayPolicyAck(const char* status) {
   if (!gatewayConnected) return;
@@ -2573,8 +2594,8 @@ static int8_t findFreeTtsSlot() {
 
 static bool ensureSpeakerForTts() {
 #if HOMEAI_WAKEWORD_ENABLE
-  if (wakeEngineReady && !wakeRecognizerPaused) {
-    ESP_SR_M5.pause();
+  if (wakeEngineReady) {
+    if (!wakeRecognizerPaused) ESP_SR_M5.pause();
     wakeRecognizerPaused = true;
     wakeListening = false;
   }
@@ -2896,10 +2917,13 @@ static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       pauseWakeRecognizerForTurn();
 #endif
 #if COMPANION_AUDIO_ENABLE
+      newsBroadcastId = "";
+      newsButtonPending = false;
       if (micStreaming) {
         if (M5.Mic.isRunning()) M5.Mic.end();
         micStreaming = false;
       }
+      if (!HOMEAI_KEYWORD_WAKE_ENABLE && M5.Mic.isRunning()) M5.Mic.end();
       if (ttsSequenceActive || ttsReceiveSlot >= 0) {
         resetTtsPipeline(true);
       }
@@ -3021,6 +3045,33 @@ static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       }
 #endif
 #if COMPANION_AUDIO_ENABLE
+      else if (!strcmp(msgType, "news.begin")) {
+        const String id = doc["id"] | "";
+        if (id.isEmpty() || !newsBroadcastId.isEmpty() || micStreaming ||
+            ttsSequenceActive || ttsReceiveSlot >= 0 ||
+            companionState != CompanionState::Idle || M5.BtnA.isPressed()
+#if HOMEAI_WAKEWORD_ENABLE
+            || followupWindowActive
+#endif
+        ) {
+          sendNewsEvent("news.reject", id);
+        } else {
+          newsBroadcastId = id;
+          newsButtonPending = false;
+          setState(CompanionState::Thinking);
+          sendNewsEvent("news.ready", id);
+        }
+      } else if (!strcmp(msgType, "news.end")) {
+        const String id = doc["id"] | "";
+        if (!newsBroadcastId.isEmpty() && id == newsBroadcastId) {
+          resetTtsPipeline(true);
+          newsBroadcastId = "";
+          setState(CompanionState::Idle);
+          infoPaused = false;
+          drawGlassFrame();
+          // The next loop starts the existing hold-to-talk path only if A is still held.
+        }
+      }
       else if (!strcmp(msgType, "tts.start")) {
         const size_t bytes = doc["bytes"] | 0;
         const uint32_t sampleRate = doc["sample_rate"] | 16000;
@@ -3643,6 +3694,7 @@ static void updateWakeNoiseFloor(const int16_t* samples, size_t count) {
 }
 
 static void onWakeSrEvent(sr_event_t event, int commandId, int phraseId) {
+  if (!HOMEAI_KEYWORD_WAKE_ENABLE) return;
   if (event == SR_EVENT_COMMAND) {
     wakeObservedCommandId = commandId;
     wakeObservedPhraseId = phraseId;
@@ -3692,7 +3744,11 @@ static bool initLocalWakeWordEngine() {
   wakeRecognizerPaused = true;
   wakeEngineReady = true;
 
-  Serial.println("[WAKE] local keyword engine ready: 逐光同学");
+  if (HOMEAI_KEYWORD_WAKE_ENABLE) {
+    Serial.println("[WAKE] local keyword engine ready: 逐光同学");
+  } else {
+    Serial.println("[WAKE] keyword disabled; follow-up VAD only");
+  }
   Serial.println("[WAKE-OBS] A1R25B1 keeps A1R25B0 wake front-end: PGA=6dB; MultiNet acceptance unchanged");
   return true;
 }
@@ -3748,8 +3804,8 @@ static bool restartWakeMicPath(const char* reason, bool recovery) {
   wakeLastFeedLevel = 0;
   wakeLastHealthLogMs = wakeFeedReadyStartedMs;
 
-  const bool modeOk = ESP_SR_M5.setMode(SR_MODE_COMMAND);
-  const bool resumeOk = ESP_SR_M5.resume();
+  const bool modeOk = !HOMEAI_KEYWORD_WAKE_ENABLE || ESP_SR_M5.setMode(SR_MODE_COMMAND);
+  const bool resumeOk = !HOMEAI_KEYWORD_WAKE_ENABLE || ESP_SR_M5.resume();
   if (!resumeOk) {
     Serial.printf(
         "[WAKE-RECOVER] ESP-SR resume FAILED reason=%s mode=%u\n",
@@ -3759,7 +3815,7 @@ static bool restartWakeMicPath(const char* reason, bool recovery) {
     return false;
   }
 
-  wakeRecognizerPaused = false;
+  wakeRecognizerPaused = !HOMEAI_KEYWORD_WAKE_ENABLE;
   wakeListening = true;
   wakeLastAudioProgressMs = millis();
 
@@ -3868,9 +3924,9 @@ static void updateWakeAudioFeed() {
           }
         }
 
-        ESP_SR_M5.feedAudio(
-            wakeRing[safeIdx],
-            AUDIO_MIC_BLOCK_SAMPLES);
+        if (HOMEAI_KEYWORD_WAKE_ENABLE) {
+          ESP_SR_M5.feedAudio(wakeRing[safeIdx], AUDIO_MIC_BLOCK_SAMPLES);
+        }
 
         ++wakeFedBlocks;
         wakeLastAudioProgressMs = now;
@@ -4281,7 +4337,7 @@ static void updateWakeWordSystem() {
   }
 
   // Event callbacks only set a flag. Product-state changes happen here.
-  if (wakeWordDetected &&
+  if (HOMEAI_KEYWORD_WAKE_ENABLE && wakeWordDetected &&
       wakeListening &&
       companionState == CompanionState::Idle) {
     logWakeObservatoryCandidate();
@@ -4309,10 +4365,14 @@ static void updateWakeWordSystem() {
     return;
   }
 
+  if (!HOMEAI_KEYWORD_WAKE_ENABLE && !followupWindowActive) {
+    if (wakeListening) pauseWakeRecognizerForTurn();
+    if (M5.Mic.isRunning()) M5.Mic.end();
+    return;
+  }
   if (!wakeListening) {
     startWakeListeningIfPossible();
   }
-
   updateWakeAudioFeed();
 }
 #endif  // COMPANION_AUDIO_ENABLE && HOMEAI_WAKEWORD_ENABLE
@@ -4554,7 +4614,7 @@ static void updateTtsPlayback() {}
 
 static void onPttStart() {
 #if COMPANION_AUDIO_ENABLE && COMPANION_GATEWAY_ENABLE
-#if HOMEAI_WAKEWORD_ENABLE
+#if HOMEAI_WAKEWORD_ENABLE && HOMEAI_KEYWORD_WAKE_ENABLE
   logManualPttWakeMissSuspect();
 #endif
   startPttCapture();
@@ -4601,8 +4661,21 @@ static void updateButtons() {
     wakeDisplaysForActivity();
   }
 
+#if COMPANION_AUDIO_ENABLE && COMPANION_GATEWAY_ENABLE
+  if (btnA && !lastBtnA && !newsBroadcastId.isEmpty()) {
+    newsButtonPending = true;
+    sendNewsEvent("news.interrupt", newsBroadcastId);
+  } else if (newsButtonPending && newsBroadcastId.isEmpty()) {
+    newsButtonPending = false;
+    if (btnA) onPttStart();
+  } else if (btnA && !lastBtnA) {
+    onPttStart();
+  }
+  if (!btnA && lastBtnA && newsBroadcastId.isEmpty() && micStreaming) onPttStop();
+#else
   if (btnA && !lastBtnA) onPttStart();
   if (!btnA && lastBtnA) onPttStop();
+#endif
 
   if (btnB && !lastBtnB) {
     btnBPressedMs = millis();
@@ -4641,7 +4714,7 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println();
-  Serial.println("=== HomeAIAgent A6.1 / Device Auth Client / Wake=逐光同学 ===");
+  Serial.printf("=== HomeAIAgent A6.1 / keyword_wake=%d / button+followup ===\n", HOMEAI_KEYWORD_WAKE_ENABLE);
 
   auto cfg = M5.config();
   M5.begin(cfg);

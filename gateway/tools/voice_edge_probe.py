@@ -20,7 +20,7 @@ async def run(args) -> int:
     cfg = VoiceEdgeSettings(
         base_url=args.url,
         token_file=Path(args.token_file).expanduser(),
-        voice="vivian",
+        voice=args.voice,
         output_rate=24000,
         strict_stream=True,
     )
@@ -36,7 +36,7 @@ async def run(args) -> int:
             pcm, rate = await voice_edge_tts_piece_pcm(phrase, cfg)
             seconds = len(pcm) / (rate * 2)
             print(
-                f"[OK] Vivian stream native PCM16 mono {rate}Hz "
+                f"[OK] {cfg.voice} stream PCM16 mono {rate}Hz "
                 f"bytes={len(pcm)} duration={seconds:.2f}s；未播放到设备"
             )
             transcript = await voice_edge_asr(pcm16_to_wav(pcm, rate), cfg)
@@ -62,7 +62,8 @@ def main() -> int:
             str(Path.home() / ".config/HomeAIAgent/voice_edge.token"),
         ),
     )
-    p.add_argument("--speak-test", action="store_true", help="test Vivian stream + SenseVoice loopback")
+    p.add_argument('--voice', choices=['vivian','yue'], default=os.getenv('VOICE_EDGE_VOICE','vivian'))
+    p.add_argument("--speak-test", action="store_true", help="test selected voice + SenseVoice loopback")
     a = p.parse_args()
     if not a.url:
         p.error("请通过 --url 或 VOICE_EDGE_URL 指定本机回环入口，例如 http://127.0.0.1:18791")

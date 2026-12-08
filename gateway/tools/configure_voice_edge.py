@@ -143,11 +143,11 @@ async def local_speech_probe(cfg: VoiceEdgeSettings) -> dict[str, Any]:
     phrase = "你好，这是本地语音链路测试。"
     pcm, rate = await voice_edge_tts_piece_pcm(phrase, cfg)
     if not pcm or rate != 24000:
-        raise RuntimeError("Vivian 原生24k语音探测返回无效 PCM")
+        raise RuntimeError("本地24k语音探测返回无效 PCM")
     wav = pcm16_to_wav(pcm, rate)
     transcript = await voice_edge_asr(wav, cfg)
     if not transcript.strip():
-        raise RuntimeError("SenseVoice 对本地 Vivian 测试语音返回空文本")
+        raise RuntimeError("SenseVoice 对本地测试语音返回空文本")
     return {
         "backend": str(health.get("backend", "unknown")),
         "pcm_bytes": len(pcm),
@@ -165,6 +165,7 @@ async def prepare_probe(
     ssh_host: str,
     remote_port: int,
     connect_timeout: float,
+    voice: str = 'vivian',
 ) -> tuple[bytes | None, dict[str, Any]]:
     if asyncssh is None:
         raise RuntimeError("缺少 asyncssh；请通过 tools/configure_voice_edge.sh 运行")
@@ -205,7 +206,7 @@ async def prepare_probe(
         cfg = VoiceEdgeSettings(
             base_url=f"http://127.0.0.1:{local_port}",
             token_file=probe_token,
-            voice="vivian",
+            voice=voice,
             output_rate=24000,
             first_chunk_chars=28,
             stream_chunk_chars=48,
@@ -236,7 +237,7 @@ def validate_config_file(path: Path) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="HomeAIAgent 本地 Voice Edge 全语音切换：SenseVoice ASR + Vivian 24k TTS，无云端回退"
+        description="HomeAIAgent 本地 Voice Edge 全语音切换：SenseVoice ASR + Vivian/Yue 24k TTS，无云端回退"
     )
     p.add_argument("action", choices=["enable", "check"])
     p.add_argument(
@@ -249,6 +250,7 @@ def main() -> int:
         default="",
         help="Air 上实际 Token 的绝对路径；enable 时可通过现有 SSH 身份安全同步",
     )
+    p.add_argument('--voice', choices=['vivian','yue'], default=None)
     p.add_argument("--ssh-user", default="")
     p.add_argument("--ssh-host", default="")
     p.add_argument("--local-port", type=int, default=18791)
@@ -271,6 +273,8 @@ def main() -> int:
         p.error("--remote-port 必须保持 8765")
 
     original = file.read_text(encoding="utf8")
+    voice = a.voice or read_key(original, 'VOICE_EDGE_VOICE') or 'vivian'
+    if voice not in ('vivian', 'yue'): p.error('invalid VOICE_EDGE_VOICE')
     ssh_user = a.ssh_user or (read_key(original, "OPENCLAW_SSH_USER") or "")
     ssh_host = a.ssh_host or (read_key(original, "OPENCLAW_SSH_HOST") or "")
     if not ssh_user or not ssh_host:
@@ -291,6 +295,7 @@ def main() -> int:
                 ssh_host=ssh_host,
                 remote_port=a.remote_port,
                 connect_timeout=max(2.0, a.connect_timeout),
+                voice=voice,
             )
         )
     except Exception as exc:
@@ -302,7 +307,7 @@ def main() -> int:
 
     print(
         f"[OK] Local Voice Edge probe backend={probe['backend']} "
-        f"Vivian={probe['pcm_bytes']}B/{probe['sample_rate']}Hz "
+        f"{voice}={probe['pcm_bytes']}B/{probe['sample_rate']}Hz "
         f"SenseVoice_chars={probe['asr_chars']}"
     )
     print(f"[OK] SenseVoice loopback transcript={probe['asr_preview']!r}")
@@ -329,7 +334,7 @@ def main() -> int:
         VoiceEdgeSettings(
             base_url=f"http://127.0.0.1:{a.local_port}",
             token_file=token,
-            voice="vivian",
+            voice=voice,
             output_rate=24000,
             strict_stream=True,
         ).validate()
@@ -341,7 +346,7 @@ def main() -> int:
             "TTS_FALLBACK": "none",
             "VOICE_EDGE_URL": f"http://127.0.0.1:{a.local_port}",
             "VOICE_EDGE_TOKEN_FILE": str(token),
-            "VOICE_EDGE_VOICE": "vivian",
+            "VOICE_EDGE_VOICE": voice,
             "VOICE_EDGE_OUTPUT_SAMPLE_RATE": "24000",
             "VOICE_EDGE_CHUNK_CHARS": "180",
             "VOICE_EDGE_FIRST_CHUNK_CHARS": "28",
@@ -374,7 +379,7 @@ def main() -> int:
     print(f"[OK] 本地全语音配置已写入：{file}")
     print(f"[BACKUP] 原配置已保留：{backup}")
     print("[SPEECH] ASR=voice_edge/SenseVoice fallback=none")
-    print("[SPEECH] TTS=voice_edge/Qwen3-TTS Vivian native=24000Hz fallback=none")
+    print(f"[SPEECH] TTS=voice_edge/{voice} PCM=24000Hz fallback=none")
     print("[SPEECH] VOLCENGINE_* 已从活动 gateway.env 清除")
     print(
         f"[TUNNEL] 127.0.0.1:{a.local_port} -> SSH/Tailscale -> "

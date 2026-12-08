@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from context.followup import FollowUpState
+from context.natural_dialog import NaturalDialogState
 from security.device_auth import AuthContext
 
 
@@ -48,10 +49,17 @@ class ClientSession:
     playback_completed_segments: int = 0
     playback_total_segments: int = 0
 
+    # News broadcast handshake is scoped to this live connection.
+    news_id: str = ""
+    news_ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    news_interrupt_event: asyncio.Event = field(default_factory=asyncio.Event)
+    news_accepted: bool = False
+
     # A5.0 no-wake continuation gate. This remains process-local and is never
     # persisted. The candidate flag is set only when a follow_up PTT start was
     # accepted inside an armed window.
     followup: FollowUpState = field(default_factory=FollowUpState)
+    natural_dialog: NaturalDialogState = field(default_factory=NaturalDialogState)
     followup_candidate_authorized: bool = False
     # Per-connection bounded PCM replay cache.  Never shared between devices,
     # persisted, or uploaded to any external service. Only a successful reply

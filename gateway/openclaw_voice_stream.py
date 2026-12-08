@@ -31,7 +31,12 @@ class SentenceBuffer:
             self.pending += char
             visible = len(self.pending.strip())
             hard = char in "。！？!?；;\n" and visible >= 2
-            soft = char in "，,、" and visible >= self.comma_chars
+            # A numeric comma might be a thousands separator (1,299), even
+            # when the SSE delta ends exactly after the comma. Wait for a real
+            # sentence boundary rather than splitting the number here.
+            numeric_comma = (char == "," and len(self.pending) >= 2
+                             and self.pending[-2].isdigit())
+            soft = char in "，,、" and visible >= self.comma_chars and not numeric_comma
             if hard or soft:
                 phrase = self.pending.strip()
                 if phrase:
